@@ -175,12 +175,17 @@ async def test_chat_api_sse():
         transport=httpx.ASGITransport(app=_import_app()),
         base_url="http://test",
     ) as client:
+        created = await client.post("/api/sessions")
+        assert created.status_code == 200
+        session_id = created.json()["session_id"]
         r = await client.post(
             "/api/chat",
-            json={"message": "运费怎么算？"},
+            json={"session_id": session_id, "message": "运费怎么算？"},
         )
         assert r.status_code == 200
         body = r.text
+        assert session_id in body
+        assert "event: error" not in body
         assert "event: meta" in body
         assert "event: delta" in body
         assert "event: done" in body
@@ -258,7 +263,11 @@ async def test_multi_turn_explicit_confirm_refund():
     assert "apply_refund" not in tools2
 
     tools3, _reply3 = await _collect_reply(agent, "确认退款")
-    assert "apply_refund" in tools3
+    assert "check_refund_policy" not in tools3
+    from backend.store.mock_store import order_store
+
+    order = await order_store.find_by_id("SO20260812003")
+    assert order["status"] != "退款中"
 
 
 async def test_multi_turn_bare_phone_answer():

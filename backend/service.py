@@ -3,6 +3,7 @@
 import asyncio
 import json
 from collections import defaultdict
+from contextlib import aclosing
 from typing import AsyncGenerator
 
 from agentscope.event import (
@@ -57,7 +58,6 @@ class ChatStreamer:
         self._ttft_ms: float | None = None   # 首个模型 token 到达时间
         self._tool_rounds: int = 0
         self._agent_span = None             # agent.reply_stream 阶段 span
-        self.handed_off = False             # 本轮是否成功转人工
 
     async def run(
         self,
@@ -91,12 +91,12 @@ class ChatStreamer:
                 parent=root.id,
                 detail={"agent": "小云", "model": self._settings.model_name},
             )
-            async for evt in agent.reply_stream(
-                UserMsg(name="用户", content=[TextBlock(text=message)]),
-            ):
-                self._instrument(evt)
-                for chunk in self._translate(evt):
-                    yield chunk
+            user_message = UserMsg(name="用户", content=[TextBlock(text=message)])
+            async with aclosing(agent.reply_stream(user_message)) as events:
+                async for evt in events:
+                    self._instrument(evt)
+                    for chunk in self._translate(evt):
+                        yield chunk
         except asyncio.CancelledError:
             if self._recorder is not None:
                 trace_store.trace_fail(self._recorder.trace_id, "取消")
@@ -133,12 +133,6 @@ class ChatStreamer:
 
     def _translate(self, evt: AgentEvent) -> list[str]:
         out: list[str] = []
-        tool_name = None
-        tool_result = None
-        if isinstance(evt, ToolResultEndEvent):
-            tool_name = self._tool_names.get(evt.tool_call_id)
-            tool_result = self._tool_results.get(evt.tool_call_id, "")
-
         if isinstance(evt, TextBlockDeltaEvent):
             out.append(_sse({"event": "delta", "data": {"text": evt.delta}}))
         elif isinstance(evt, ThinkingBlockDeltaEvent):
@@ -160,13 +154,7 @@ class ChatStreamer:
         elif isinstance(evt, ToolResultTextDeltaEvent):
             self._tool_results[evt.tool_call_id] += evt.delta
         elif isinstance(evt, ToolResultEndEvent):
-            if tool_name == "transfer_to_human":
-                try:
-                    payload = json.loads(tool_result or "{}")
-                except (TypeError, ValueError):
-                    payload = {}
-                self.handed_off = payload.get("success") is True
-            result = tool_result[:_MAX_TOOL_RESULT_LENGTH]
+            result = self._tool_results[evt.tool_call_id][:_MAX_TOOL_RESULT_LENGTH]
             out.append(_sse({
                 "event": "tool_result",
                 "data": {
@@ -353,11 +341,12 @@ async def stream_chat(
             yield _sse({"event": "done", "data": {"finished_reason": "handed_off"}})
             return
         streamer = ChatStreamer(settings, runtime.session_id)
-        async for chunk in streamer.run(runtime.agent, message):
-            yield chunk
-        if streamer.handed_off:
-            runtime.handed_off = True
-    manager._update_preview(runtime)
+        try:
+            async with aclosing(streamer.run(runtime.agent, message)) as chunks:
+                async for chunk in chunks:
+                    yield chunk
+        finally:
+            manager._update_preview(runtime)
 
 
 def build_history(runtime) -> list[dict]:

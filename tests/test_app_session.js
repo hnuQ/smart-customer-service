@@ -5,6 +5,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
+const { TextEncoder } = require("node:util");
 
 const source = fs.readFileSync(path.join(__dirname, "..", "web", "app.js"), "utf8");
 const tick = () => new Promise((resolve) => setImmediate(resolve));
@@ -21,6 +22,8 @@ class FakeElement {
     this.listeners = {};
     this.classList = { toggle() {}, add() {}, remove() {} };
   }
+  set innerHTML(value) { this.html = value; this.children = []; }
+  get innerHTML() { return this.html; }
   addEventListener(name, fn) { this.listeners[name] = fn; }
   appendChild(child) { this.children.push(child); return child; }
   querySelector(selector) {
@@ -30,7 +33,14 @@ class FakeElement {
   remove() {}
 }
 
-function harness({ saved = null, historyStatus = 200, serverSessionId = "sess_server", quickPrompts = [] } = {}) {
+function deferred() {
+  let resolve;
+  const promise = new Promise((done) => { resolve = done; });
+  return { promise, resolve };
+}
+
+function harness({ saved = null, historyStatus = 200, quickPrompts = [],
+  sessions = [], createGate, histories = {}, chatSessionId } = {}) {
   const ids = ["messages", "input", "send-btn", "new-session-btn", "quick-prompts",
     "session-list", "agent-name", "agent-avatar", "model-badge", "status-dot", "status-text"];
   const elements = Object.fromEntries(ids.map((id) => [id, new FakeElement()]));
@@ -50,15 +60,29 @@ function harness({ saved = null, historyStatus = 200, serverSessionId = "sess_se
       if (url === "/api/config") {
         return { ok: true, json: async () => ({ agent_name: "小云", model_provider: "mock", model_name: "离线", quick_prompts: quickPrompts }) };
       }
-      if (url === "/api/sessions" && opts.method === "POST") {
-        return { ok: true, json: async () => ({ session_id: serverSessionId }) };
+      if (url === "/api/sessions" && opts?.method === "POST") {
+        const id = createGate ? await createGate.promise : "sess_server";
+        return { ok: true, json: async () => ({ session_id: id }) };
       }
-      if (url === "/api/sessions" && opts.method !== "POST") {
-        return { ok: true, json: async () => ({ sessions: [] }) };
+      if (url === "/api/sessions") {
+        return { ok: true, json: async () => ({ sessions }) };
       }
       if (url.endsWith("/history")) {
+        const id = url.split("/")[3];
+        if (histories[id]) {
+          const messages = await histories[id].promise;
+          return { ok: true, json: async () => ({ messages }) };
+        }
         await historyGate;
         return { ok: historyStatus === 200, status: historyStatus, json: async () => ({ messages: [] }) };
+      }
+      if (url === "/api/chat") {
+        const id = chatSessionId || JSON.parse(opts.body).session_id;
+        const stream = new TextEncoder().encode(
+          `event: meta\ndata: ${JSON.stringify({ session_id: id })}\n\nevent: done\ndata: {}\n\n`,
+        );
+        const chunks = [{ value: stream, done: false }, { done: true }];
+        return { ok: true, body: { getReader: () => ({ read: async () => chunks.shift() }) } };
       }
       throw new Error(`未模拟的请求：${url}`);
     },
@@ -109,7 +133,7 @@ async function testQuickPromptWaitsForSessionReady() {
 }
 
 async function testSendUsesServerSessionId() {
-  const h = harness();
+  const h = harness({ chatSessionId: "sess_replaced" });
   await tick();
   await tick();
   h.elements.input.value = "测试";
@@ -118,11 +142,69 @@ async function testSendUsesServerSessionId() {
   const chat = h.calls.filter((c) => c.url === "/api/chat");
   assert.equal(chat.length, 1);
   assert.equal(JSON.parse(chat[0].opts.body).session_id, "sess_server");
+  assert.equal(h.storage.get("yk_cs_session"), "sess_replaced");
+}
+
+function send(h, text) {
+  h.elements.input.value = text;
+  h.elements["send-btn"].listeners.click();
+}
+
+async function testNewSessionBlocksSendingUntilCreated() {
+  const createGate = deferred();
+  const h = harness({ saved: "sess_old", createGate, sessions: [{ session_id: "other" }] });
+  h.resolveHistory();
+  await tick();
+  const creating = h.elements["new-session-btn"].listeners.click();
+  h.elements["session-list"].children[0].listeners.click();
+  send(h, "旧会话不应收到");
+  assert.equal(h.calls.filter((c) => c.url === "/api/chat").length, 0);
+  assert.equal(h.calls.some((c) => c.url === "/api/sessions/other/history"), false);
+  createGate.resolve("sess_new");
+  await creating;
+  send(h, "新会话消息");
+  assert.equal(JSON.parse(h.calls.find((c) => c.url === "/api/chat").opts.body).session_id, "sess_new");
+}
+
+async function testLatestHistoryWins() {
+  const a = deferred();
+  const b = deferred();
+  const h = harness({ sessions: [{ session_id: "a" }, { session_id: "b" }], histories: { a, b } });
+  await tick();
+  const [first, second] = h.elements["session-list"].children;
+  first.listeners.click();
+  second.listeners.click();
+  assert.equal(h.elements.input.disabled, true);
+  b.resolve([{ role: "user", text: "会话 B" }]);
+  await tick();
+  a.resolve([{ role: "user", text: "会话 A" }]);
+  await tick();
+  assert.equal(h.elements.messages.children[0].bubble.textContent, "会话 B");
+  send(h, "发给 B");
+  assert.equal(JSON.parse(h.calls.find((c) => c.url === "/api/chat").opts.body).session_id, "b");
+}
+
+async function testTemporaryHistoryFailureKeepsSession() {
+  const h = harness({ saved: "sess_saved", historyStatus: 503 });
+  h.resolveHistory();
+  await tick();
+  assert.equal(h.storage.get("yk_cs_session"), "sess_saved");
+  assert.equal(h.calls.some((c) => c.opts?.method === "POST"), false);
+  assert.equal(h.elements.input.disabled, true);
+}
+
+async function testMissingHistoryCreatesReplacement() {
+  const h = harness({ saved: "sess_missing", historyStatus: 404 });
+  h.resolveHistory();
+  await tick();
+  assert.equal(h.storage.get("yk_cs_session"), "sess_server");
+  assert.equal(h.elements.input.disabled, false);
 }
 
 (async () => {
   const tests = [testNoSavedSessionSkipsHistory, testSavedSessionLoadsHistoryOnce, testInputDisabledUntilSessionReady,
-    testQuickPromptWaitsForSessionReady, testSendUsesServerSessionId];
+    testQuickPromptWaitsForSessionReady, testSendUsesServerSessionId, testNewSessionBlocksSendingUntilCreated,
+    testLatestHistoryWins, testTemporaryHistoryFailureKeepsSession, testMissingHistoryCreatesReplacement];
   let failed = 0;
   for (const test of tests) {
     try {

@@ -11,6 +11,9 @@
     sessionId: null,
     streaming: false,
     ready: false,
+    switching: false,
+    creating: false,
+    sessionRequest: 0,
   };
 
   const $ = (id) => document.getElementById(id);
@@ -76,7 +79,7 @@
 
   async function api(url, opts) {
     const res = await fetch(url, opts);
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    if (!res.ok) throw Object.assign(new Error(`HTTP ${res.status}`), { status: res.status });
     return res.json();
   }
 
@@ -218,7 +221,7 @@
   }
   // ---------------- SSE 解析 ----------------
   function send(message) {
-    if (!state.ready || state.streaming) return;
+    if (!state.ready || state.streaming || state.switching) return;
     state.streaming = true;
     setSendDisabled(true);
     el.input.value = "";
@@ -322,8 +325,10 @@
   }
 
   function setSendDisabled(v) {
-    el.sendBtn.disabled = v || !state.ready;
-    el.input.disabled = v || !state.ready;
+    const disabled = v || state.streaming || state.switching || !state.ready;
+    el.sendBtn.disabled = disabled;
+    el.input.disabled = disabled;
+    el.newSession.disabled = disabled;
   }
 
   // ---------------- 会话 ----------------
@@ -336,10 +341,25 @@
   }
 
   async function switchSession(id) {
-    state.sessionId = id;
-    localStorage.setItem(LS_KEY, id);
-    const r = await api(`/api/sessions/${id}/history`);
-    renderHistory(r.messages || []);
+    const request = ++state.sessionRequest;
+    state.switching = true;
+    setSendDisabled(true);
+    try {
+      const r = await api(`/api/sessions/${encodeURIComponent(id)}/history`);
+      if (request !== state.sessionRequest) return;
+      renderHistory(r.messages || []);
+      state.sessionId = id;
+      localStorage.setItem(LS_KEY, id);
+      setStatus(true, "在线");
+      refreshSessions();
+    } catch (_) {
+      if (request === state.sessionRequest) setStatus(false, "会话加载失败，请重试");
+    } finally {
+      if (request === state.sessionRequest) {
+        state.switching = false;
+        setSendDisabled(false);
+      }
+    }
   }
 
   function showEmptyHint() {
@@ -386,7 +406,9 @@
         const t = s.preview || "(空对话)";
         it.innerHTML = `<span class="t">${escapeHtml(t)}</span><span class="m">${escapeHtml((s.message_count || 0) + " 条消息")}</span>`;
         it.addEventListener("click", () => {
-          if (s.session_id !== state.sessionId && !state.streaming) switchSession(s.session_id);
+          if (s.session_id !== state.sessionId && !state.streaming && !state.creating) {
+            switchSession(s.session_id);
+          }
         });
         el.sessions.appendChild(it);
       }
@@ -401,8 +423,9 @@
       state.sessionId = saved;
       renderHistory(r.messages || []);
       return true;
-    } catch (_) {
-      return false;
+    } catch (error) {
+      if (error.status === 404) return false;
+      throw error;
     }
   }
 
@@ -425,7 +448,7 @@
       chip.className = "chip";
       chip.textContent = q;
       chip.addEventListener("click", () => {
-        if (!state.ready) return;
+        if (!state.ready || state.switching || state.streaming) return;
         el.input.value = q;
         send(q);
       });
@@ -433,17 +456,34 @@
     }
 
     // 有旧会话时只读取一次历史；失效或首次访问时新建会话。
-    const restored = await restoreSession(localStorage.getItem(LS_KEY));
-    if (!restored) await createSession();
+    try {
+      const restored = await restoreSession(localStorage.getItem(LS_KEY));
+      if (!restored) await createSession();
+    } catch (_) {
+      setStatus(false, "会话加载失败，请刷新页面重试");
+      return;
+    }
     state.ready = true;
     setSendDisabled(false);
     refreshSessions();
     setStatus(true, "在线");
 
     el.newSession.addEventListener("click", async () => {
-      if (state.streaming) return;
-      await createSession();
-      await refreshSessions();
+      if (!state.ready || state.streaming || state.switching) return;
+      state.creating = true;
+      state.switching = true;
+      setSendDisabled(true);
+      try {
+        await createSession();
+        setStatus(true, "在线");
+        await refreshSessions();
+      } catch (_) {
+        setStatus(false, "新建会话失败，请重试");
+      } finally {
+        state.creating = false;
+        state.switching = false;
+        setSendDisabled(false);
+      }
     });
     el.sendBtn.addEventListener("click", () => {
       const v = el.input.value.trim();

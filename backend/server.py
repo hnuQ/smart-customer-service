@@ -111,12 +111,8 @@ async def session_history(session_id: str) -> dict:
 async def chat(req: ChatRequest) -> StreamingResponse:
     from .service import stream_chat
 
-    async def gen():
-        async for chunk in stream_chat(manager, settings, req.session_id, req.message):
-            yield chunk
-
     return StreamingResponse(
-        gen(),
+        stream_chat(manager, settings, req.session_id, req.message),
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache",
