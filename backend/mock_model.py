@@ -23,6 +23,8 @@ from agentscope.formatter import OpenAIChatFormatter
 from agentscope.message import TextBlock, ThinkingBlock, ToolCallBlock
 from agentscope._utils._common import _generate_id
 
+from .tools.refunds import is_refund_confirmation, is_refund_request
+
 _ORDER_RE = re.compile(r"SO\d{8,}", re.IGNORECASE)
 _PHONE_RE = re.compile(r"(?<!\d)(\d{4})(?!\d)")
 _SKU_RE = re.compile(r"P\d{3,4}", re.IGNORECASE)
@@ -156,8 +158,8 @@ def _resolve_followup(intent: str, user_text: str, messages: list[Msg]) -> str:
         pending = _pending_intent(messages)
         return pending or intent
     # 退款写操作只接受明确确认，不能把“好的”等泛化回复串用到历史退款提示。
-    if text.strip("。！!？?~～ ") in ("确认退款", "确认申请退款"):
-        return "refund"
+    if is_refund_confirmation(text):
+        return "refund_confirmation"
     return intent
 
 
@@ -176,7 +178,9 @@ def _intent(text: str) -> str:
                            "能退", "可退", "不要了", "想退", "申请退")):
         if any(k in text for k in ("能退", "可以退", "行不行", "可退", "什么条件", "规则", "支持退")):
             return "refund_inquiry"
-        return "refund"
+        if is_refund_request(text):
+            return "refund"
+        return "fallback"
     if any(k in text for k in ("取消订单", "帮我取消", "取消这个订单", "取消这单", "取消吧", "取消掉")):
         return "cancel"
     if any(k in text for k in ("物流", "快递", "到哪", "送到哪", "签收", "发货了", "发出了", "多久能到", "什么时候到", "派送")):
@@ -391,6 +395,13 @@ class OfflineChatModel(ChatModelBase):
             return {"type": "tool", "name": "cancel_order",
                     "args": {"order_id": order_id, "reason": "用户主动取消"},
                     "intent_note": "取消未发货订单"}
+
+        if intent == "refund_confirmation":
+            if order_id:
+                return {"type": "tool", "name": "apply_refund",
+                        "args": {"order_id": order_id, "reason": ex["reason"]},
+                        "intent_note": "校验上一轮的退款确认"}
+            return {"type": "answer", "text": "请先提供订单号并查询退款资格，再确认退款。"}
 
         if intent == "refund":
             if order_id:

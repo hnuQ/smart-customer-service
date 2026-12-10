@@ -1,6 +1,10 @@
 # -*- coding: utf-8 -*-
 """用户档案、工单与转人工工具。"""
+from agentscope.state import AgentState
+
 from ..store.mock_store import order_store, ticket_store, user_store
+
+HANDOFF_TICKET_KEY = "handoff_ticket_id"
 
 
 async def query_user_profile(phone_tail: str) -> dict:
@@ -65,18 +69,20 @@ async def create_ticket(
     }
 
 
-async def transfer_to_human(reason: str) -> dict:
+async def transfer_to_human(reason: str, **injected: AgentState) -> dict:
     """转接人工客服。当用户明确要求人工服务，或问题超出智能客服能力范围（复杂纠纷、情绪激烈需要安抚）时调用。转接后请停止自动答复。
 
     Args:
         reason: 转人工的原因简述。
     """
+    state = injected["_agent_state"]
     ticket = await ticket_store.create(
         title="转人工客服请求",
         detail=f"转人工原因：{reason}",
         category="other",
         priority="high",
     )
+    state.middle_context[HANDOFF_TICKET_KEY] = ticket["ticket_id"]
     return {
         "success": True,
         "ticket_id": ticket["ticket_id"],

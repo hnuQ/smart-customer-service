@@ -12,6 +12,7 @@ from typing import Any
 from agentscope.agent import Agent
 
 from .config import Settings
+from .tools.support import HANDOFF_TICKET_KEY
 
 
 @dataclass
@@ -23,8 +24,11 @@ class SessionRuntime:
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     created_at: str = field(default_factory=lambda: datetime.now().isoformat(timespec="seconds"))
     last_active_at: str = field(default_factory=lambda: datetime.now().isoformat(timespec="seconds"))
-    handed_off: bool = False
     preview: str = ""
+
+    @property
+    def handed_off(self) -> bool:
+        return HANDOFF_TICKET_KEY in self.agent.state.middle_context
 
 
 class SessionManager:

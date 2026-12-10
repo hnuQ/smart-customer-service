@@ -19,7 +19,7 @@ def _preserve_data(tmp_path):
         shutil.copy(backup / name, _DATA / name)
 
 
-def _state(session_id="s1", user_text="确认退款"):
+def _state(session_id="s1", user_text="请帮我退款"):
     from agentscope.message import Msg, TextBlock
     from agentscope.state import AgentState
     return AgentState(session_id=session_id, context=[Msg(name="用户", content=[TextBlock(text=user_text)], role="user")])
@@ -51,7 +51,7 @@ async def test_expired_pending_is_rejected():
     from datetime import datetime, timedelta
     from backend.tools.refunds import apply_refund, check_refund_policy
 
-    state = _state(user_text="确认退款")
+    state = _state()
     await check_refund_policy("SO20260812003", _agent_state=state)
     pending = state.middle_context["pending_refund"]
     pending["expires_at"] = (datetime.now() - timedelta(seconds=1)).isoformat()
@@ -90,6 +90,15 @@ async def test_inquiry_after_pending_is_not_confirmation():
     result = await apply_refund("SO20260812003", "拍错了", _agent_state=state)
     assert result["success"] is False
     assert "确认退款" in result["message"]
+
+
+async def test_tool_rejects_negated_refund_even_with_same_turn_snapshot():
+    from backend.tools.refunds import apply_refund, check_refund_policy
+
+    state = _state(user_text="这笔订单不要退款")
+    await check_refund_policy("SO20260812003", _agent_state=state)
+    result = await apply_refund("SO20260812003", "用户要求退款", _agent_state=state)
+    assert result["success"] is False
 
 
 async def test_successful_refund_consumes_pending_once():
@@ -164,8 +173,67 @@ async def test_explicit_confirmation_after_policy_applies_refund():
     agent = _make_agent("sess_explicit_confirm")
     await _collect(agent, "SO20260812003 能退吗？")
     tools, reply = await _collect(agent, "确认退款")
+    assert "check_refund_policy" not in tools
     assert "apply_refund" in tools
     assert "提交" in reply
+
+
+async def test_tool_cannot_refresh_snapshot_during_confirmation():
+    from agentscope.message import Msg, TextBlock
+    from backend.tools.refunds import check_refund_policy
+
+    state = _state(user_text="SO20260812003 能退吗？")
+    await check_refund_policy("SO20260812003", _agent_state=state)
+    pending = state.middle_context["pending_refund"].copy()
+    state.context = [*state.context, Msg(
+        name="用户", role="user", content=[TextBlock(text="确认退款")],
+    )]
+
+    result = await check_refund_policy("SO20260810001", _agent_state=state)
+
+    assert result["refundable"] is False
+    assert state.middle_context["pending_refund"] == pending
+
+
+@pytest.mark.parametrize("message", ["不要退款", "查询退款进度", "确认退款？", "我之前申请退款"])
+async def test_non_request_does_not_apply_refund(message):
+    from backend.store.mock_store import order_store, ticket_store
+
+    agent = _make_agent("sess_no_refund")
+    order_id = "SO20260812003"
+    before = await order_store.find_by_id(order_id)
+    tickets = len(await ticket_store.all())
+    await _collect(agent, f"{order_id} 能退吗？")
+    await _collect(agent, message)
+    assert await order_store.find_by_id(order_id) == before
+    assert len(await ticket_store.all()) == tickets
+
+
+@pytest.mark.parametrize("change", ["missing", "intervening", "expired", "amount"])
+async def test_confirmation_cannot_replace_invalid_snapshot(change):
+    from datetime import datetime, timedelta
+    from backend.store.mock_store import order_store, ticket_store
+
+    agent = _make_agent("sess_invalid_refund")
+    order_id = "SO20260812003"
+    if change == "missing":
+        await _collect(agent, f"查一下 {order_id} 的物流")
+    else:
+        await _collect(agent, f"{order_id} 能退吗？")
+    if change == "intervening":
+        await _collect(agent, "运费怎么算？")
+    if change == "expired":
+        agent.state.middle_context["pending_refund"]["expires_at"] = (
+            datetime.now() - timedelta(seconds=1)
+        ).isoformat()
+    if change == "amount":
+        await order_store.update(order_id, amount=1)
+    before = await order_store.find_by_id(order_id)
+    tickets = len(await ticket_store.all())
+    tools, _ = await _collect(agent, "确认退款")
+    assert "check_refund_policy" not in tools
+    assert await order_store.find_by_id(order_id) == before
+    assert len(await ticket_store.all()) == tickets
 
 
 async def test_unrelated_refundable_check_does_not_authorize_generic_ack():
