@@ -1,0 +1,25 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# 环境与密钥
+.env
+
+# 编辑器
+.idea/
+.vscode/
+*.swp
+
+# 调试 / 临时产物
+_*.txt
+_*.jpg
+_*.png
+_*.log
+logs/
