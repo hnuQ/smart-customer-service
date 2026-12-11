@@ -12,12 +12,12 @@ const state = {
 
 const KIND_COLOR = {
   root: "#3b82f6", agent: "#8b5cf6", thinking: "#a855f7", text: "#16a34a",
-  tool: "#f59e0b", tool_exec: "#fb923c", tool_args: "#fbbf24", event: "#64748b", error: "#ef4444",
+  tool: "#f59e0b", tool_exec: "#fb923c", storage: "#0d9488", tool_call: "#d97706", tool_args: "#fbbf24", event: "#64748b", error: "#ef4444",
 };
 const KIND_LABEL = {
   root: "请求 root", agent: "Agent reply_stream", thinking: "模型思考",
   text: "生成回复", tool: "工具调用", tool_exec: "工具执行回填",
-  tool_args: "生成参数", event: "事件",
+  storage: "存储", tool_call: "模型请求工具", tool_args: "生成参数", event: "事件",
 };
 
 function fmtMs(v) {
@@ -89,7 +89,7 @@ function traceRowHtml(t, sel) {
   const tools = (t.tools || []).map((n) => `<span class="tool">${escapeHtml(n)}</span>`).join("");
   return `
   <div class="trace-item ${sel ? "sel" : ""}" data-id="${t.id}">
-    <span class="id">${t.id.slice(4, 12)}</span>
+    <span class="id">${t.id.slice(0, 8)}</span>
     <span class="st ${t.status}">${t.status === "done" ? "完成" : t.status === "failed" ? "失败" : "进行中"}</span>
     <span class="msg">消息 ${t.message_chars || 0} 字符（正文不导出）</span>
     <span class="trace-tools">${tools}</span>
@@ -99,7 +99,7 @@ function traceRowHtml(t, sel) {
 }
 
 function optionHtml(t) {
-  const label = `[${t.id.slice(4, 12)}] ${t.message_chars || 0} 字符 (${fmtMs(t.total_ms)})`;
+  const label = `[${t.id.slice(0, 8)}] ${t.message_chars || 0} 字符 (${fmtMs(t.total_ms)})`;
   return `<option value="${t.id}">${escapeHtml(label)}</option>`;
 }
 

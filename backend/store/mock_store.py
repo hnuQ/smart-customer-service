@@ -9,6 +9,7 @@ from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from typing import Any
 
+from ..telemetry import operation
 from . import business_db
 
 _DATA_DIR = Path(__file__).resolve().parent.parent / "data"
@@ -49,14 +50,16 @@ def now_cn() -> str:
 
 async def _read_json(name: str) -> Any:
     path = _DATA_DIR / name
-    text = await asyncio.to_thread(path.read_text, encoding="utf-8-sig")
-    return json.loads(text)
+    with operation("json.read", "storage"):
+        text = await asyncio.to_thread(path.read_text, encoding="utf-8-sig")
+        return json.loads(text)
 
 
 async def _write_json(name: str, data: Any) -> None:
     path = _DATA_DIR / name
     payload = json.dumps(data, ensure_ascii=False, indent=2)
-    await asyncio.to_thread(_replace_json_atomically, path, payload)
+    with operation("json.write", "storage"):
+        await asyncio.to_thread(_replace_json_atomically, path, payload)
 
 
 class OrderStore:
@@ -202,8 +205,7 @@ class CartStore:
         self._filename = filename
 
     async def _data(self) -> dict:
-        text = await asyncio.to_thread((_DATA_DIR / self._filename).read_text, encoding="utf-8-sig")
-        data = json.loads(text) or {}
+        data = await _read_json(self._filename) or {}
         # 旧购物车以四位尾号为键，仅迁移能唯一确定归属的数据。
         legacy_keys = [k for k in data if len(k) == 4 and k.isdigit()]
         if legacy_keys:

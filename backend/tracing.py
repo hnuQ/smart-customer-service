@@ -113,10 +113,10 @@ class TraceRecorder:
     """一个 trace 的记录器，供流式过程中埋点调用。"""
 
     def __init__(self, store: "TraceStore", session_id: str, message: str,
-                 model_name: str, brand_name: str) -> None:
+                 model_name: str, brand_name: str, trace_id: str | None = None) -> None:
         self.store = store
         self.trace = TraceRecord(
-            id="trc_" + uuid.uuid4().hex[:12],
+            id=trace_id or "trc_" + uuid.uuid4().hex[:12],
             session_id=session_id,
             message_chars=len(message),
             started_at=datetime.now().isoformat(timespec="seconds"),
@@ -234,8 +234,8 @@ class TraceStore:
 
     # ---- 生命周期 ----
     def trace_begin(self, session_id: str, message: str,
-                    model_name: str = "", brand_name: str = "云雀商城") -> TraceRecorder:
-        recorder = TraceRecorder(self, session_id, message, model_name, brand_name)
+                    model_name: str = "", brand_name: str = "云雀商城", trace_id: str | None = None) -> TraceRecorder:
+        recorder = TraceRecorder(self, session_id, message, model_name, brand_name, trace_id)
         with self._lock:
             self._inflight[recorder.trace_id] = recorder
         return recorder

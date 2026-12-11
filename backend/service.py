@@ -4,7 +4,7 @@ import asyncio
 import json
 import logging
 from collections import defaultdict
-from contextlib import aclosing
+from contextlib import aclosing, nullcontext
 from typing import AsyncGenerator
 
 from agentscope.event import (
@@ -27,7 +27,8 @@ from .session_manager import SessionRuntime
 from .store import handoff
 from .tools.support import HANDOFF_TICKET_KEY
 from .tools import TOOL_NAMES
-from .tracing import TraceRecorder, trace_store
+from .tracing import TraceRecorder
+from . import telemetry
 
 def _sse(payload: dict) -> str:
     """把事件字典编码为一条 SSE 消息。"""
@@ -64,6 +65,21 @@ class ChatStreamer:
         agent,
         message: str,
     ) -> AsyncGenerator[str, None]:
+        current = telemetry.current.get()
+        request = nullcontext(current) if current else telemetry.operation("chat", "root")
+        with request as root, telemetry.operation("agent.reply_stream", "agent") as agent_layer:
+            self._recorder = root.recorder
+            self._agent_span = agent_layer.record
+            if self._recorder:
+                rec = self._recorder.trace
+                rec.session_id = self._session_id
+                rec.model_name = self._settings.model_name
+                rec.message_chars = len(message)
+            async with aclosing(self._run(agent, message)) as chunks:
+                async for chunk in chunks:
+                    yield chunk
+
+    async def _run(self, agent, message):
         yield _sse({
             "event": "meta",
             "data": {
@@ -76,7 +92,6 @@ class ChatStreamer:
         })
 
         try:
-            self._trace(self._start_trace, message)
             user_message = UserMsg(name="用户", content=[TextBlock(text=message)])
             async with aclosing(agent.reply_stream(user_message)) as events:
                 async for evt in events:
@@ -90,12 +105,14 @@ class ChatStreamer:
                         yield _sse({"event": "done", "data": {"finished_reason": "handed_off"}})
                         return
         except (asyncio.CancelledError, GeneratorExit):
-            if self._recorder is not None:
-                self._trace(self._recorder.fail, "取消")
+            layer = telemetry.current.get()
+            layer.fail()
+            layer.root.fail()
             raise
         except Exception:
-            if self._recorder is not None:
-                self._trace(self._recorder.fail, "失败")
+            layer = telemetry.current.get()
+            layer.fail()
+            layer.root.fail()
             # 原始异常可能包含路径、凭证或业务数据，只返回通用错误。
             yield _sse({"event": "error", "data": {"message": "服务暂时不可用，请稍后重试"}})
         finally:
@@ -107,45 +124,13 @@ class ChatStreamer:
         except Exception:
             logging.getLogger(__name__).warning("聊天追踪组件不可用")
 
-    def _start_trace(self, message):
-        self._recorder = trace_store.trace_begin(
-            self._session_id, message, self._settings.model_name
-        )
-        root = self._recorder.begin_span(
-            kind="root",
-            name="处理用户消息 handle_chat",
-            parent=None,
-            detail={"message_chars": len(message)},
-        )
-        self._agent_span = self._recorder.begin_span(
-            kind="agent",
-            name="客服智能体 小云 · reply_stream",
-            parent=root.id,
-            detail={"agent": "小云", "model": self._settings.model_name},
-        )
-
     def _finish_trace(self):
         rec = self._recorder
         if rec is not None:
-            if self._agent_span is not None:
-                rec.close_span(
-                    self._agent_span.id,
-                    attrs={
-                        "ttft_ms": self._ttft_ms,
-                        "tool_rounds": self._tool_rounds,
-                    },
-                )
-                self._agent_span = None
             # 落盘本轮关键信息，供调试平台列表/统计使用
             rec.trace.ttft_ms = self._ttft_ms
             rec.trace.rounds = self._tool_rounds + 1 if self._tool_rounds else 1
             rec.set_tools(self._tools_used())
-            if rec.root_id is not None:
-                rec.close_span(
-                    rec.root_id,
-                    attrs={"total_ms_all_stages": rec.now()},
-                )
-            trace_store.trace_finish(rec)
             self._recorder = None
 
     @staticmethod
@@ -225,7 +210,7 @@ class ChatStreamer:
         self._mark_ttft()
         self._close_phase_spans()
         span = rec.begin_span(
-            kind="tool",
+            kind="tool_call",
             name=f"工具调用 {self._tool_name(evt.tool_call_name)}",
             parent=self._agent_span.id if self._agent_span is not None else None,
             detail={"tool_name": self._tool_name(evt.tool_call_name)},

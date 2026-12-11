@@ -2,6 +2,7 @@
 """客服业务工具集。"""
 from agentscope.tool import FunctionTool, Toolkit
 
+from ..telemetry import traced_tool
 from .knowledge import search_faq
 from .orders import list_recent_orders, query_order, track_logistics
 from .refunds import apply_refund, cancel_order, check_refund_policy
@@ -27,8 +28,8 @@ TOOL_NAMES = frozenset(fn.__name__ for fn in (*READ_TOOLS, *WRITE_TOOLS))
 def build_toolkit() -> Toolkit:
     public_reads = {search_faq, list_products, query_product}
     return Toolkit(tools=[
-        *(FunctionTool(fn, is_read_only=True, is_state_injected=fn not in public_reads)
+        *(FunctionTool(traced_tool(fn), is_read_only=True, is_state_injected=fn not in public_reads)
           for fn in READ_TOOLS),
-        *(FunctionTool(fn, is_read_only=False, is_state_injected=True, is_concurrency_safe=False)
+        *(FunctionTool(traced_tool(fn), is_read_only=False, is_state_injected=True, is_concurrency_safe=False)
           for fn in WRITE_TOOLS),
     ])

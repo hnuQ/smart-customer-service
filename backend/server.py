@@ -5,7 +5,7 @@ toC 智能客服的 HTTP 层，基于 AgentScope 2.0 的 Agent / 事件流构建
 前端通过 SSE 实时接收公开回复增量与脱敏后的工具调用状态。
 """
 import asyncio
-from contextlib import asynccontextmanager
+from contextlib import aclosing, asynccontextmanager
 
 from fastapi import Depends, FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
@@ -15,6 +15,7 @@ from .auth import can_access_ticket, require_admin, require_customer, require_st
 from .config import get_settings, ROOT_DIR
 from .session_manager import SessionManager
 from .store import handoff
+from .telemetry import ChatTraceMiddleware, current
 from .schemas import ChatRequest, ConfigResponse
 
 WEB_DIR = ROOT_DIR / "web"
@@ -48,6 +49,8 @@ app.add_middleware(
     allow_headers=["Authorization", "Content-Type"],
 )
 
+
+app.add_middleware(ChatTraceMiddleware)
 
 from .admin import create_admin_router
 
@@ -142,6 +145,13 @@ async def customer_ticket(ticket_id: str, identity=Depends(require_customer)) ->
     return {"ticket": {k: ticket[k] for k in fields if k in ticket}}
 
 
+class ChatResponse(StreamingResponse):
+    async def stream_response(self, send):
+        # 发送中断时在当前任务内关闭 Agent 生成器和 Span。
+        async with aclosing(self.body_iterator):
+            await super().stream_response(send)
+
+
 @app.post("/api/chat")
 async def chat(req: ChatRequest, identity=Depends(require_customer)) -> StreamingResponse:
     from .service import handoff_events, stream_chat
@@ -149,13 +159,21 @@ async def chat(req: ChatRequest, identity=Depends(require_customer)) -> Streamin
     if req.session_id and manager.get(req.session_id) is None:
         session = await asyncio.to_thread(handoff.customer, req.session_id, identity.user_id, req.message)
         if session:
+            layer = current.get()
+            if layer and layer.recorder:
+                layer.recorder.trace.session_id = session["session_id"]
+                layer.recorder.trace.message_chars = len(req.message)
             return StreamingResponse(handoff_events(session), media_type="text/event-stream")
 
     try:
         runtime = await manager.get_or_create(req.session_id, identity)
     except LookupError:
         raise HTTPException(status_code=404, detail="会话不存在") from None
-    return StreamingResponse(
+    layer = current.get()
+    if layer and layer.recorder:
+        layer.recorder.trace.session_id = runtime.session_id
+        layer.recorder.trace.message_chars = len(req.message)
+    return ChatResponse(
         stream_chat(runtime, settings, req.message),
         media_type="text/event-stream",
         headers={

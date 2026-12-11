@@ -4,6 +4,7 @@ import sqlite3
 from contextlib import closing
 import uuid
 
+from ..telemetry import operation
 from ..auth import can_access_ticket
 from . import business_db, mock_store
 
@@ -49,7 +50,7 @@ def customer(session_id, user_id, message=None):
 def changed(session_id, user_id, revision):
     # 订阅只在转人工事务提交后启动。空闲连接轮询时无需争用 SQLite 写锁。
     path = mock_store._DATA_DIR / "business.sqlite3"
-    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+    with operation("sqlite.read", "storage"), closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
         row = db.execute("SELECT data FROM records WHERE collection=? AND id=? "
                          "AND json_extract(data,'$.user_id')=? AND json_extract(data,'$.revision')!=?",
                          (SESSIONS, session_id, user_id, revision)).fetchone()
