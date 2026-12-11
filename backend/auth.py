@@ -84,6 +84,9 @@ async def require_identity(
         return _DEMO_IDENTITIES[token]
     if settings.admin_token and token == settings.admin_token:
         return AuthContext("admin", "admin")
+    for staff_id, account in settings.staff_accounts.items():
+        if token and token == account.get("token"):
+            return AuthContext("staff", staff_id, groups=tuple(account["groups"]))
     if settings.staff_token and token == settings.staff_token:
         return AuthContext("staff", settings.staff_id, groups=settings.staff_groups)
     from .store.mock_store import user_store

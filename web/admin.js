@@ -105,10 +105,50 @@ function renderTickets() {
   );
 }
 
+async function showHandoff(ticket, action = "view", text = "") {
+  const modal = $("#ticketModal");
+  const id = ticket.ticket_id;
+  try {
+    const data = await api("/api/admin/tickets/" + encodeURIComponent(id) + "/handoff", {
+      method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({action, text})
+    });
+    if (modal._tid !== id || modal.classList.contains("hidden")) return;
+    const box = $("#ticketModalBody");
+    const names = {staff: "人工客服", user: "顾客", assistant: "智能客服"};
+    box.innerHTML = "<p>" + esc(data.handoff) + "</p>" + data.messages.map(m =>
+      "<p><b>" + esc(names[m.role]) + "</b> " + esc(m.text) + "</p>").join("");
+    if (data.handoff === "人工处理中" && data.can_handle) {
+      box.insertAdjacentHTML("beforeend", '<label>回复内容 <textarea id="handoffReply" maxlength="4000"></textarea></label>');
+    }
+    const actions = data.handoff === "待人工" ? [["claim", "认领"]] :
+      data.handoff === "人工处理中" && data.can_handle ? [["reply", "发送回复"], ["close", "结束会话"]] : [];
+    actions.push(["view", "刷新对话"]);
+    for (const [next, label] of actions) {
+      const button = document.createElement("button");
+      button.textContent = label;
+      button.onclick = async () => {
+        button.disabled = true;
+        await showHandoff(ticket, next, next === "reply" ? $("#handoffReply").value : "");
+        button.disabled = false;
+      };
+      box.appendChild(button);
+    }
+    if (action !== "view") await refreshTickets();
+  } catch (error) { toast(error.message); }
+}
+
 function openTicket(id) {
   const t = allTickets.find((x) => x.ticket_id === id);
   if (!t) return;
   $("#ticketModalTitle").textContent = "处理工单 · " + t.ticket_id;
+  $("#ticketModalSave").hidden = Boolean(t.handoff);
+  if (t.handoff) {
+    $("#ticketModal")._tid = id;
+    $("#ticketModalBody").textContent = "正在加载对话…";
+    $("#ticketModal").classList.remove("hidden");
+    showHandoff(t);
+    return;
+  }
   $("#ticketModalBody").innerHTML =
     '<div class="kv"><b>类型：</b>' + esc(t.category_cn || t.category) + "</div>" +
     '<div class="kv"><b>标题：</b>' + esc(t.title) + "</div>" +

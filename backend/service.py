@@ -24,6 +24,8 @@ from agentscope.message import Msg, UserMsg, TextBlock
 
 from .config import Settings
 from .session_manager import SessionRuntime
+from .store import handoff
+from .tools.support import HANDOFF_TICKET_KEY
 from .tools import TOOL_NAMES
 from .tracing import TraceRecorder, trace_store
 
@@ -81,6 +83,12 @@ class ChatStreamer:
                     self._trace(self._instrument, evt)
                     for chunk in self._translate(evt):
                         yield chunk
+                    if isinstance(evt, ToolResultEndEvent) and HANDOFF_TICKET_KEY in agent.state.middle_context:
+                        session = await asyncio.to_thread(
+                            handoff.customer, self._session_id, agent.state.middle_context["_identity"]["user_id"])
+                        yield _sse({"event": "handoff", "data": handoff.public(session)})
+                        yield _sse({"event": "done", "data": {"finished_reason": "handed_off"}})
+                        return
         except (asyncio.CancelledError, GeneratorExit):
             if self._recorder is not None:
                 self._trace(self._recorder.fail, "取消")
@@ -323,23 +331,10 @@ async def stream_chat(
 ) -> AsyncGenerator[str, None]:
     """流式处理一条用户消息，产出 SSE 文本。"""
     async with runtime.lock:
-        if runtime.handed_off:
-            yield _sse({
-                "event": "meta",
-                "data": {
-                    "session_id": runtime.session_id,
-                    "agent_name": settings.agent_name,
-                    "brand_name": settings.brand_name,
-                    "model_provider": settings.model_provider,
-                    "model_name": settings.model_name,
-                    "handed_off": True,
-                },
-            })
-            yield _sse({
-                "event": "delta",
-                "data": {"text": "当前会话已转人工客服，智能客服已停止自动回复。请等待人工接入，或点击“新的对话”开始新的咨询。"},
-            })
-            yield _sse({"event": "done", "data": {"finished_reason": "handed_off"}})
+        session = await asyncio.to_thread(handoff.customer, runtime.session_id, runtime.identity.user_id, message)
+        if session:
+            for chunk in handoff_events(session):
+                yield chunk
             return
         streamer = ChatStreamer(settings, runtime.session_id)
         try:
@@ -348,6 +343,12 @@ async def stream_chat(
                     yield chunk
         finally:
             runtime.update_preview()
+
+
+def handoff_events(session):
+    yield _sse({"event": "meta", "data": {"session_id": session["session_id"], "handed_off": True}})
+    yield _sse({"event": "handoff", "data": handoff.public(session)})
+    yield _sse({"event": "done", "data": {"finished_reason": "handed_off"}})
 
 
 def build_history(runtime) -> list[dict]:

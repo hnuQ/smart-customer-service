@@ -103,6 +103,18 @@ class SessionManager:
             if identity is None or runtime.identity == identity
         ]
 
+    async def summaries(self, identity=None):
+        from .store import handoff
+
+        durable = await asyncio.to_thread(handoff.summaries, identity.user_id if identity else None)
+        items = {s["session_id"]: s for s in durable}
+        for runtime in self.list(identity):
+            if runtime.session_id not in items:
+                items[runtime.session_id] = dict(session_id=runtime.session_id, created_at=runtime.created_at,
+                    last_active_at=runtime.last_active_at, message_count=len(runtime.agent.state.context),
+                    preview=runtime.preview, handed_off=runtime.handed_off)
+        return sorted(items.values(), key=lambda item: item["last_active_at"], reverse=True)
+
     def remove(self, session_id: str) -> None:
         self._sessions.pop(session_id, None)
 

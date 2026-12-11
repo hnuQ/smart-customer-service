@@ -41,6 +41,7 @@ class Settings:
     demo_auth_enabled: bool = False
     customer_tokens: dict[str, str] = field(default_factory=dict, repr=False)
     admin_token: str | None = None
+    staff_accounts: dict = field(default_factory=dict, repr=False)
     staff_token: str | None = None
     staff_id: str = "staff_local"
     staff_groups: tuple[str, ...] = ("after_sales_a",)
@@ -96,6 +97,7 @@ def get_settings() -> Settings:
         demo_auth_enabled=_parse_bool(os.getenv("DEMO_AUTH_ENABLED", "false")),
         customer_tokens=json.loads(os.getenv("CUSTOMER_TOKENS", "{}")),
         admin_token=os.getenv("ADMIN_TOKEN") or None,
+        staff_accounts=json.loads(os.getenv("STAFF_ACCOUNTS", "{}")),
         staff_token=os.getenv("STAFF_TOKEN") or None,
         staff_id=os.getenv("STAFF_ID", "staff_local"),
         staff_groups=tuple(

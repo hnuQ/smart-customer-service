@@ -69,7 +69,8 @@ async def test_http_handoff_stops_follow_up_for_same_session(tmp_path):
         before = len(tickets)
         second = await client.post("/api/chat", json={"session_id": session_id, "message": "继续提问"})
         assert second.status_code == 200
-        assert "智能客服已停止自动回复" in second.text
+        assert '"handoff": "待人工"' in second.text
+        assert "event: delta" not in second.text
         assert '"handed_off": true' in second.text
         assert '"finished_reason": "handed_off"' in second.text
         assert "transfer_to_human" not in second.text
