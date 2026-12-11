@@ -11,6 +11,7 @@ from typing import Any
 
 from agentscope.agent import Agent
 
+from .auth import AuthContext
 from .config import Settings
 from .tools.support import HANDOFF_TICKET_KEY
 
@@ -21,6 +22,7 @@ class SessionRuntime:
 
     session_id: str
     agent: Agent
+    identity: AuthContext
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     created_at: str = field(default_factory=lambda: datetime.now().isoformat(timespec="seconds"))
     last_active_at: str = field(default_factory=lambda: datetime.now().isoformat(timespec="seconds"))
@@ -29,6 +31,15 @@ class SessionRuntime:
     @property
     def handed_off(self) -> bool:
         return HANDOFF_TICKET_KEY in self.agent.state.middle_context
+
+
+    def update_preview(self) -> None:
+        history = self.agent.state.context
+        for msg in reversed(history):
+            if msg.role == "user":
+                preview = msg.get_text_content() or ""
+                self.preview = preview[:32] if preview else ""
+                return
 
 
 class SessionManager:
@@ -51,7 +62,7 @@ class SessionManager:
             except asyncio.CancelledError:
                 pass
 
-    async def create(self) -> SessionRuntime:
+    async def create(self, identity: AuthContext) -> SessionRuntime:
         # 内存上限淘汰（LRU：按 last_active_at 排序剔除最久未活动的会话）
         if len(self._sessions) >= self._settings.max_sessions:
             stale = sorted(
@@ -66,34 +77,34 @@ class SessionManager:
         session_id = "sess_" + uuid.uuid4().hex[:12]
         runtime = SessionRuntime(
             session_id=session_id,
-            agent=self._agent_factory(session_id),
+            agent=self._agent_factory(session_id, identity=identity),
+            identity=identity,
         )
         self._sessions[session_id] = runtime
         return runtime
 
-    async def get_or_create(self, session_id: str | None) -> SessionRuntime:
-        if session_id and session_id in self._sessions:
-            runtime = self._sessions[session_id]
+    async def get_or_create(
+        self, session_id: str | None, identity: AuthContext,
+    ) -> SessionRuntime:
+        if session_id is not None:
+            runtime = self.get(session_id)
+            if runtime is None or runtime.identity != identity:
+                raise LookupError("会话不存在")
             runtime.last_active_at = datetime.now().isoformat(timespec="seconds")
             return runtime
-        return await self.create()
+        return await self.create(identity)
 
     def get(self, session_id: str) -> SessionRuntime | None:
         return self._sessions.get(session_id)
 
-    def list(self) -> list[SessionRuntime]:
-        return list(self._sessions.values())
+    def list(self, identity: AuthContext | None = None) -> list[SessionRuntime]:
+        return [
+            runtime for runtime in self._sessions.values()
+            if identity is None or runtime.identity == identity
+        ]
 
     def remove(self, session_id: str) -> None:
         self._sessions.pop(session_id, None)
-
-    def _update_preview(self, runtime: SessionRuntime) -> None:
-        history = runtime.agent.state.context
-        for msg in reversed(history):
-            if msg.role == "user":
-                preview = msg.get_text_content() or ""
-                runtime.preview = preview[:32] if preview else ""
-                return
 
     async def _gc_loop(self) -> None:
         while True:

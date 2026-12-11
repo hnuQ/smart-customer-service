@@ -1,28 +1,19 @@
 # -*- coding: utf-8 -*-
 """退款确认必须绑定当前会话、订单和有效快照。"""
-import shutil
-from pathlib import Path
 
 import pytest
 
-_DATA = Path(__file__).resolve().parent.parent / "backend" / "data"
-
-
-@pytest.fixture(autouse=True)
-def _preserve_data(tmp_path):
-    backup = tmp_path / "data_bak"
-    backup.mkdir()
-    for name in ("orders.json", "tickets.json"):
-        shutil.copy(_DATA / name, backup / name)
-    yield
-    for name in ("orders.json", "tickets.json"):
-        shutil.copy(backup / name, _DATA / name)
-
+from backend.auth import AuthContext
 
 def _state(session_id="s1", user_text="请帮我退款"):
     from agentscope.message import Msg, TextBlock
     from agentscope.state import AgentState
-    return AgentState(session_id=session_id, context=[Msg(name="用户", content=[TextBlock(text=user_text)], role="user")])
+    from backend.auth import AuthContext
+    return AgentState(
+        session_id=session_id,
+        context=[Msg(name="用户", content=[TextBlock(text=user_text)], role="user")],
+        middle_context={"_identity": AuthContext("customer", "U10001", phone_tail="3721").as_dict()},
+    )
 
 
 async def test_apply_refund_without_pending_is_rejected():
@@ -109,7 +100,7 @@ async def test_successful_refund_consumes_pending_once():
     first = await apply_refund("SO20260812003", "拍错了", _agent_state=state)
     second = await apply_refund("SO20260812003", "拍错了", _agent_state=state)
     assert first["success"] is True
-    assert second["success"] is False
+    assert second == first
     assert "pending_refund" not in state.middle_context
 
 
@@ -119,7 +110,7 @@ def _make_agent(session_id):
     from backend.agent_factory import build_customer_service_agent
     from backend.config import get_settings
     from backend.mock_model import OfflineChatModel
-    return build_customer_service_agent(get_settings(), session_id, model=OfflineChatModel())
+    return build_customer_service_agent(get_settings(), session_id, model=OfflineChatModel(), identity=AuthContext("customer", "U10001", phone_tail="3721"))
 
 
 async def _collect(agent, message):

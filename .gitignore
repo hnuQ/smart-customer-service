@@ -23,3 +23,5 @@ _*.jpg
 _*.png
 _*.log
 logs/
+
+backend/data/business.sqlite3*

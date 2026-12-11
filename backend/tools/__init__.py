@@ -17,29 +17,18 @@ from .shop import (
 )
 
 
+READ_TOOLS = (query_order, list_recent_orders, track_logistics, query_user_profile,
+              search_faq, list_products, query_product, view_cart)
+WRITE_TOOLS = (check_refund_policy, apply_refund, cancel_order, create_ticket, transfer_to_human,
+               add_to_cart, update_cart_item, place_order, pay_order)
+TOOL_NAMES = frozenset(fn.__name__ for fn in (*READ_TOOLS, *WRITE_TOOLS))
+
+
 def build_toolkit() -> Toolkit:
-    """构建面向客服 Agent 的 Toolkit（AgentScope 2.0 工具层）。"""
-    return Toolkit(
-        tools=[
-            FunctionTool(query_order, is_read_only=True),
-            FunctionTool(list_recent_orders, is_read_only=True),
-            FunctionTool(track_logistics, is_read_only=True),
-            FunctionTool(query_user_profile, is_read_only=True),
-            FunctionTool(search_faq, is_read_only=True),
-            FunctionTool(check_refund_policy, is_state_injected=True),
-            FunctionTool(apply_refund, is_state_injected=True),
-            FunctionTool(cancel_order),
-            FunctionTool(create_ticket),
-            FunctionTool(transfer_to_human, is_state_injected=True),
-            FunctionTool(list_products, is_read_only=True),
-            FunctionTool(query_product, is_read_only=True),
-            FunctionTool(view_cart, is_read_only=True),
-            FunctionTool(add_to_cart),
-            FunctionTool(update_cart_item),
-            FunctionTool(place_order),
-            FunctionTool(pay_order),
-        ],
-    )
-
-
-__all__ = ["build_toolkit"]
+    public_reads = {search_faq, list_products, query_product}
+    return Toolkit(tools=[
+        *(FunctionTool(fn, is_read_only=True, is_state_injected=fn not in public_reads)
+          for fn in READ_TOOLS),
+        *(FunctionTool(fn, is_read_only=False, is_state_injected=True, is_concurrency_safe=False)
+          for fn in WRITE_TOOLS),
+    ])

@@ -1,11 +1,13 @@
 # -*- coding: utf-8 -*-
 """售后 / 退款 / 取消订单工具。"""
 import re
+import uuid
 from datetime import datetime, timedelta
 
 from agentscope.message import Msg
 from agentscope.state import AgentState
 
+from ..auth import confirm_write, identity_from_state
 from ..store.mock_store import now_cn, order_store, ticket_store
 
 _PENDING_KEY = "pending_refund"
@@ -62,8 +64,9 @@ async def check_refund_policy(order_id: str, **injected: AgentState) -> dict:
     source_message = _latest_user_message(_agent_state)
     if source_message and is_refund_confirmation(source_message.get_text_content() or ""):
         return {"refundable": False, "reason": "确认时请使用上一轮退款资格查询结果"}
+    identity = identity_from_state(_agent_state)
     order = await order_store.find_by_id(order_id)
-    if not order:
+    if not order or order.get("user_id") != identity.user_id:
         _agent_state.middle_context.pop(_PENDING_KEY, None)
         return {"found": False, "message": f"未查询到订单 {order_id.strip().upper()}"}
 
@@ -74,13 +77,19 @@ async def check_refund_policy(order_id: str, **injected: AgentState) -> dict:
             if status == "待发货"
             else "可申请退货退款：商品完好且签收 7 天内支持七天无理由；商家签收退货并验收后 1-3 个工作日退款"
         )
-        _agent_state.middle_context[_PENDING_KEY] = {
+        confirmation = {
             "order_id": order["order_id"],
             "amount": order.get("amount"),
+            "operation_id": uuid.uuid4().hex,
+            "order_status": status,
+            "refund_type": "仅退款" if status == "待发货" else "退货退款",
             "session_id": _agent_state.session_id,
+            "user_id": identity.user_id,
             "source_message_id": source_message.id if source_message else None,
             "expires_at": (datetime.now() + _PENDING_TTL).isoformat(),
         }
+        await ticket_store.remember_refund(confirmation)
+        _agent_state.middle_context[_PENDING_KEY] = confirmation
         return {
             "found": True,
             "refundable": True,
@@ -115,12 +124,16 @@ async def apply_refund(order_id: str, reason: str, **injected: AgentState) -> di
     if not (explicit_confirmation or is_refund_request(text)):
         return {"success": False, "message": "请明确回复「确认退款」后再提交申请"}
 
+    identity = identity_from_state(_agent_state)
     order = await order_store.find_by_id(order_id)
-    if not order:
+    if not order or order.get("user_id") != identity.user_id:
         return {"success": False, "message": f"未查询到订单 {order_id.strip().upper()}"}
 
     pending = _agent_state.middle_context.get(_PENDING_KEY)
     if not pending:
+        last = _agent_state.middle_context.get("last_refund")
+        if last and last["message_id"] == current_message.id and last["order_id"] == order["order_id"]:
+            return last["result"]
         return {"success": False, "message": "请先查询退款资格并明确确认，再提交申请"}
     source_matches = not explicit_confirmation and pending.get("source_message_id") == current_message.id
     # 允许紧接政策提示后的明确确认；中间插入其他用户消息后，旧快照失效。
@@ -131,6 +144,7 @@ async def apply_refund(order_id: str, reason: str, **injected: AgentState) -> di
     )
     if (
         pending.get("session_id") != _agent_state.session_id
+        or pending.get("user_id") != identity.user_id
         or pending.get("order_id") != order["order_id"]
         or not (source_matches or next_turn_confirmation)
     ):
@@ -146,25 +160,23 @@ async def apply_refund(order_id: str, reason: str, **injected: AgentState) -> di
         _agent_state.middle_context.pop(_PENDING_KEY, None)
         return {"success": False, "message": "退款金额已变化，请重新查询资格并确认"}
 
-    status = order.get("status", "")
-    if status not in _REFUNDABLE_STATUS:
+    refund_type = pending["refund_type"]
+    operation_id = str(pending["operation_id"])
+    try:
+        ticket = await ticket_store.apply_refund_atomically(
+            user_id=identity.user_id,
+            operation_id=operation_id,
+            session_id=_agent_state.session_id,
+            amount=pending["amount"],
+            title=f"退款申请（{refund_type}）",
+            detail=f"订单 {order['order_id']} 申请{refund_type}，原因：{reason}",
+            order_id=order["order_id"],
+        )
+    except (ValueError, LookupError) as exc:
         _agent_state.middle_context.pop(_PENDING_KEY, None)
-        return {
-            "success": False,
-            "message": _UNREFUNDABLE_REASON.get(status, "当前状态不支持退款"),
-        }
-
-    refund_type = "仅退款" if status == "待发货" else "退货退款"
-    ticket = await ticket_store.create(
-        title=f"退款申请（{refund_type}）",
-        detail=f"订单 {order['order_id']} 申请{refund_type}，原因：{reason}",
-        category="refund",
-        order_id=order["order_id"],
-        priority="high",
-    )
-    await order_store.update(order_id, status="退款中")
+        return {"success": False, "message": str(exc)}
     _agent_state.middle_context.pop(_PENDING_KEY, None)
-    return {
+    result = {
         "success": True,
         "refund_type": refund_type,
         "amount": order.get("amount"),
@@ -175,16 +187,22 @@ async def apply_refund(order_id: str, reason: str, **injected: AgentState) -> di
         ),
     }
 
+    _agent_state.middle_context["last_refund"] = {
+        "order_id": order["order_id"], "message_id": current_message.id, "result": result,
+    }
+    return result
 
-async def cancel_order(order_id: str, reason: str = "") -> dict:
+
+async def cancel_order(order_id: str, reason: str = "", **injected) -> dict:
     """取消未发货订单（写操作）。仅「待付款 / 待发货」状态可取消；已发货订单请改用退款流程。
 
     Args:
         order_id: 完整的订单号。
         reason: 取消原因，可为空。
     """
+    identity = identity_from_state(injected["_agent_state"])
     order = await order_store.find_by_id(order_id)
-    if not order:
+    if not order or order.get("user_id") != identity.user_id:
         return {"found": False, "message": f"未查询到订单 {order_id.strip().upper()}"}
 
     status = order.get("status", "")
@@ -194,12 +212,18 @@ async def cancel_order(order_id: str, reason: str = "") -> dict:
             "message": f"订单当前状态为「{status}」，无法直接取消，可走退款流程",
         }
 
+    confirmation = confirm_write(injected["_agent_state"], f"取消订单 {order['order_id']}")
+    if confirmation:
+        return confirmation
     updated = await order_store.update(
         order_id,
+        expected={"user_id": identity.user_id, "status": status},
         status="已取消",
         cancelled_at=now_cn(),
         cancel_reason=reason,
     )
+    if updated is None:
+        return {"success": False, "message": "订单状态已变化，请重新查询"}
     return {
         "success": True,
         "order_id": updated["order_id"],

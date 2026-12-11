@@ -15,7 +15,7 @@ def test_search_applies_before_limit():
     old = _finished_trace(store, "s1", "needle 查询订单")
     _finished_trace(store, "s2", "其他问题")
 
-    assert store.list_recent(limit=1, search="needle") == [old]
+    assert store.list_recent(limit=1, search=old.id) == [old]
 
 
 def test_session_filter_applies_before_limit():

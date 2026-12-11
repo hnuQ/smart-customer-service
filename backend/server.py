@@ -2,30 +2,28 @@
 """FastAPI 服务入口：REST + SSE 聊天接口 + 静态前端。
 
 toC 智能客服的 HTTP 层，基于 AgentScope 2.0 的 Agent / 事件流构建，
-前端通过 SSE 实时接收思考过程、工具调用与回复增量。
+前端通过 SSE 实时接收公开回复增量与脱敏后的工具调用状态。
 """
-import json
 from contextlib import asynccontextmanager
-from pathlib import Path
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import Depends, FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, StreamingResponse
-from fastapi.staticfiles import StaticFiles
+from fastapi.responses import FileResponse, Response, StreamingResponse
 
+from .auth import can_access_ticket, require_admin, require_customer, require_staff
 from .config import get_settings, ROOT_DIR
 from .session_manager import SessionManager
-from .schemas import ChatRequest, ConfigResponse, HistoryMessage
+from .schemas import ChatRequest, ConfigResponse
 
 WEB_DIR = ROOT_DIR / "web"
 
 settings = get_settings()
 
 
-def _agent_factory(session_id: str):
+def _agent_factory(session_id: str, *, identity):
     from .agent_factory import build_customer_service_agent
 
-    return build_customer_service_agent(settings, session_id)
+    return build_customer_service_agent(settings, session_id, identity=identity)
 
 
 manager = SessionManager(settings=settings, agent_factory=_agent_factory)
@@ -42,19 +40,20 @@ app = FastAPI(title="云雀商城智能客服 API", version="1.0.0", lifespan=li
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=list(settings.allowed_origins),
+    allow_credentials=bool(settings.allowed_origins),
+    allow_methods=["GET", "POST", "PATCH", "PUT", "DELETE"],
+    allow_headers=["Authorization", "Content-Type"],
 )
 
 
 from .admin import create_admin_router
 
-app.include_router(create_admin_router(manager))
+app.include_router(create_admin_router(manager, require_staff=require_staff))
 
 from .debug import create_debug_router
 
-app.include_router(create_debug_router(manager))
+app.include_router(create_debug_router(manager, require_staff=require_admin))
 
 
 @app.get("/api/health")
@@ -76,15 +75,15 @@ async def config() -> ConfigResponse:
 
 
 @app.post("/api/sessions")
-async def create_session() -> dict:
-    runtime = await manager.create()
+async def create_session(identity=Depends(require_customer)) -> dict:
+    runtime = await manager.create(identity)
     return {"session_id": runtime.session_id}
 
 
 @app.get("/api/sessions")
-async def list_sessions() -> dict:
+async def list_sessions(identity=Depends(require_customer)) -> dict:
     items = []
-    for runtime in manager.list():
+    for runtime in manager.list(identity):
         items.append({
             "session_id": runtime.session_id,
             "created_at": runtime.created_at,
@@ -98,21 +97,36 @@ async def list_sessions() -> dict:
 
 
 @app.get("/api/sessions/{session_id}/history")
-async def session_history(session_id: str) -> dict:
+async def session_history(session_id: str, identity=Depends(require_customer)) -> dict:
     runtime = manager.get(session_id)
-    if not runtime:
+    if not runtime or runtime.identity != identity:
         raise HTTPException(status_code=404, detail="会话不存在")
     from .service import build_history
 
     return {"messages": build_history(runtime)}
 
 
+@app.get("/api/tickets/{ticket_id}")
+async def customer_ticket(ticket_id: str, identity=Depends(require_customer)) -> dict:
+    from .store.mock_store import ticket_store
+
+    ticket = await ticket_store.find_by_id(ticket_id)
+    if not ticket or not can_access_ticket(identity, ticket):
+        raise HTTPException(status_code=404, detail="工单不存在")
+    fields = ("ticket_id", "title", "category", "status", "created_at", "reply", "replied_at")
+    return {"ticket": {k: ticket[k] for k in fields if k in ticket}}
+
+
 @app.post("/api/chat")
-async def chat(req: ChatRequest) -> StreamingResponse:
+async def chat(req: ChatRequest, identity=Depends(require_customer)) -> StreamingResponse:
     from .service import stream_chat
 
+    try:
+        runtime = await manager.get_or_create(req.session_id, identity)
+    except LookupError:
+        raise HTTPException(status_code=404, detail="会话不存在") from None
     return StreamingResponse(
-        stream_chat(manager, settings, req.session_id, req.message),
+        stream_chat(runtime, settings, req.message),
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache",
@@ -128,18 +142,31 @@ async def index() -> FileResponse:
 
 
 @app.get("/chat")
-async def chat_page() -> FileResponse:
+async def chat_page(identity=Depends(require_customer)) -> FileResponse:
     return FileResponse(WEB_DIR / "index.html")
+
+
 @app.get("/admin")
-async def admin() -> FileResponse:
+async def admin(identity=Depends(require_staff)) -> FileResponse:
     return FileResponse(WEB_DIR / "admin.html")
 
 
 @app.get("/debug")
-async def debug_platform() -> FileResponse:
+async def debug_platform(identity=Depends(require_admin)) -> FileResponse:
     return FileResponse(WEB_DIR / "debug.html")
 
 
-# 静态资源（app.js / style.css）
-if (WEB_DIR / "index.html").exists():
-    app.mount("/web", StaticFiles(directory=str(WEB_DIR)), name="web")
+@app.get("/web/{filename:path}")
+async def public_asset(filename: str) -> Response:
+    """只开放聊天页所需资源，后台HTML必须走带鉴权的页面路由。"""
+    if filename not in {
+        "app.js", "style.css", "admin.js", "debug.js", "admin.css", "debug.css",
+        "home.html", "vendor/mermaid.min.js",
+    }:
+        raise HTTPException(status_code=404, detail="资源不存在")
+    path = (WEB_DIR / filename).resolve()
+    if WEB_DIR.resolve() not in path.parents or not path.is_file():
+        raise HTTPException(status_code=404, detail="资源不存在")
+    if path.suffix == ".html":
+        return FileResponse(path)
+    return FileResponse(path, headers={"Cache-Control": "public, max-age=3600"})

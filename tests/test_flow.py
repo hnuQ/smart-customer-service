@@ -2,26 +2,10 @@
 """端到端流程测试（使用 AgentScope 离线规则模型，无网络依赖）。"""
 import json
 import os
-import shutil
-from pathlib import Path
 
 import pytest
 
-_ROOT = Path(__file__).resolve().parent.parent
-_DATA = _ROOT / "backend" / "data"
-
-
-@pytest.fixture(autouse=True)
-def _preserve_data(tmp_path):
-    """备份并在结束时还原 JSON 数据，避免测试污染演示数据。"""
-    backup = tmp_path / "data_bak"
-    backup.mkdir()
-    for name in ("orders.json", "tickets.json", "faq.json", "users.json", "cart.json", "products.json"):
-        shutil.copy(_DATA / name, backup / name)
-    yield
-    for name in ("orders.json", "tickets.json", "faq.json", "users.json", "cart.json", "products.json"):
-        shutil.copy(backup / name, _DATA / name)
-
+from backend.auth import AuthContext
 
 def _make_agent(session_id: str = "test_sess"):
     os.environ["MODEL_PROVIDER"] = "mock"
@@ -33,7 +17,7 @@ def _make_agent(session_id: str = "test_sess"):
     return build_customer_service_agent(
         settings,
         session_id,
-        model=OfflineChatModel(),
+        model=OfflineChatModel(), identity=AuthContext("customer", "U10001", phone_tail="3721"),
     )
 
 
@@ -102,7 +86,7 @@ async def test_shopping_add_and_view_cart():
     from backend.store.mock_store import cart_store, product_store
 
     sku = "P1002"
-    before = await cart_store.get("3721")
+    before = await cart_store.get("U10001")
     before_qty = next((row["qty"] for row in before if row["sku"] == sku), 0)
 
     agent = _make_agent()
@@ -110,7 +94,7 @@ async def test_shopping_add_and_view_cart():
     assert "add_to_cart" in tools
     assert "购物车" in reply
 
-    after = await cart_store.get("3721")
+    after = await cart_store.get("U10001")
     after_qty = next(row["qty"] for row in after if row["sku"] == sku)
     assert after_qty == before_qty + 1
     product = await product_store.find_by_sku(sku)
@@ -174,6 +158,7 @@ async def test_chat_api_sse():
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=_import_app()),
         base_url="http://test",
+        headers={"Authorization": "Bearer demo-customer-a"},
     ) as client:
         created = await client.post("/api/sessions")
         assert created.status_code == 200
@@ -197,6 +182,7 @@ async def test_debug_api_trace_pipeline():
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=_import_app()),
         base_url="http://test",
+        headers={"Authorization": "Bearer demo-customer-a"},
     ) as client:
         # 先跑一轮对话产生 trace（物流查询必走工具调用）
         r = await client.post(
@@ -205,15 +191,24 @@ async def test_debug_api_trace_pipeline():
         )
         assert r.status_code == 200
 
-        s = await client.get("/api/debug/summary")
+        s = await client.get(
+            "/api/debug/summary",
+            headers={"Authorization": "Bearer demo-admin"},
+        )
         assert s.status_code == 200
         assert s.json()["total"] >= 1
 
-        t = await client.get("/api/debug/traces")
+        t = await client.get(
+            "/api/debug/traces",
+            headers={"Authorization": "Bearer demo-admin"},
+        )
         traces = t.json()["traces"]
         assert traces
 
-        detail = await client.get(f"/api/debug/traces/{traces[0]['id']}")
+        detail = await client.get(
+            f"/api/debug/traces/{traces[0]['id']}",
+            headers={"Authorization": "Bearer demo-admin"},
+        )
         assert detail.status_code == 200
         trace = detail.json()["trace"]
         kinds = {sp["kind"] for sp in trace["spans"]}
@@ -221,15 +216,21 @@ async def test_debug_api_trace_pipeline():
         assert any(e["name"] == "reply_end" for e in trace["events"])
 
         # 火焰图：单条与聚合两种模式
-        f_one = await client.get(f"/api/debug/flamegraph?trace_id={traces[0]['id']}")
+        admin_headers = {"Authorization": "Bearer demo-admin"}
+        f_one = await client.get(
+            f"/api/debug/flamegraph?trace_id={traces[0]['id']}",
+            headers=admin_headers,
+        )
         assert f_one.status_code == 200
         assert f_one.json()["flame"]["children"]
-        f_all = await client.get("/api/debug/flamegraph")
+        f_all = await client.get("/api/debug/flamegraph", headers=admin_headers)
         assert f_all.json()["flame"]["children"]
 
-        c = await client.post("/api/debug/clear")
+        c = await client.post("/api/debug/clear", headers=admin_headers)
         assert c.status_code == 200
-        assert (await client.get("/api/debug/summary")).json()["total"] == 0
+        assert (await client.get(
+            "/api/debug/summary", headers=admin_headers,
+        )).json()["total"] == 0
 
 
 def _import_app():

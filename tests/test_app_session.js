@@ -40,7 +40,7 @@ function deferred() {
 }
 
 function harness({ saved = null, historyStatus = 200, quickPrompts = [],
-  sessions = [], createGate, histories = {}, chatSessionId } = {}) {
+  token = "test-customer-token", sessions = [], createGate, histories = {}, chatSessionId } = {}) {
   const ids = ["messages", "input", "send-btn", "new-session-btn", "quick-prompts",
     "session-list", "agent-name", "agent-avatar", "model-badge", "status-dot", "status-text"];
   const elements = Object.fromEntries(ids.map((id) => [id, new FakeElement()]));
@@ -48,12 +48,14 @@ function harness({ saved = null, historyStatus = 200, quickPrompts = [],
   let resolveHistory;
   const historyGate = new Promise((resolve) => { resolveHistory = resolve; });
   const storage = new Map(saved ? [["yk_cs_session", saved]] : []);
+  if (token) storage.set("yk_cs_token", token);
   const context = {
     document: { getElementById: (id) => elements[id], createElement: () => new FakeElement() },
     localStorage: {
       getItem: (key) => storage.get(key) || null,
       setItem: (key, value) => storage.set(key, value),
     },
+    Headers: global.Headers,
     TextDecoder,
     fetch: async (url, opts) => {
       calls.push({ url, opts });
@@ -184,6 +186,36 @@ async function testLatestHistoryWins() {
   assert.equal(JSON.parse(h.calls.find((c) => c.url === "/api/chat").opts.body).session_id, "b");
 }
 
+async function testEveryApiRequestCarriesBearerIdentity() {
+  const h = harness({ saved: "sess_saved" });
+  await tick();
+  h.resolveHistory();
+  await tick();
+  send(h, "测试身份头");
+  await tick();
+  const requests = h.calls.filter((c) => c.url !== "/api/config");
+  assert.equal(requests.length > 0, true);
+  for (const call of requests) {
+    const headers = call.opts.headers;
+    const auth = headers instanceof Headers
+      ? headers.get("Authorization")
+      : headers.Authorization;
+    assert.equal(auth, "Bearer test-customer-token");
+  }
+}
+
+async function testBrowserCredentialsAreUsedWithoutStoredToken() {
+  const h = harness({ token: null });
+  await tick();
+  send(h, "测试");
+  await tick();
+  const chat = h.calls.find((call) => call.url === "/api/chat");
+  assert.ok(chat);
+  assert.equal(new Headers(chat.opts.headers).has("Authorization"), false);
+  const sessions = h.calls.find((call) => call.url === "/api/sessions");
+  assert.equal(sessions.opts.headers.has("Authorization"), false);
+}
+
 async function testTemporaryHistoryFailureKeepsSession() {
   const h = harness({ saved: "sess_saved", historyStatus: 503 });
   h.resolveHistory();
@@ -204,7 +236,8 @@ async function testMissingHistoryCreatesReplacement() {
 (async () => {
   const tests = [testNoSavedSessionSkipsHistory, testSavedSessionLoadsHistoryOnce, testInputDisabledUntilSessionReady,
     testQuickPromptWaitsForSessionReady, testSendUsesServerSessionId, testNewSessionBlocksSendingUntilCreated,
-    testLatestHistoryWins, testTemporaryHistoryFailureKeepsSession, testMissingHistoryCreatesReplacement];
+    testLatestHistoryWins, testEveryApiRequestCarriesBearerIdentity, testBrowserCredentialsAreUsedWithoutStoredToken,
+    testTemporaryHistoryFailureKeepsSession, testMissingHistoryCreatesReplacement];
   let failed = 0;
   for (const test of tests) {
     try {
