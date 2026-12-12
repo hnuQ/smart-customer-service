@@ -27,7 +27,7 @@ from .config import Settings
 from .session_manager import SessionRuntime
 from .store import handoff
 from .tools import TOOL_NAMES
-from .tools.refunds import is_refund_confirmation, is_refund_request, replay_refund
+from .tools.refunds import is_refund_confirmation, is_refund_request, refund_progress, replay_refund
 from .tools.shop import replay_checkout
 from .tools.support import HANDOFF_TICKET_KEY
 from .tracing import TraceRecorder
@@ -98,6 +98,8 @@ class ChatStreamer:
             receipt = None
             if hasattr(agent, "state"):
                 receipt = await replay_checkout(agent.state, message)
+                if receipt is None:
+                    receipt = await refund_progress(agent.state, message)
             if receipt is None and (is_refund_confirmation(message) or is_refund_request(message)):
                 receipt = await replay_refund(agent.state, user_message)
             if receipt is not None:

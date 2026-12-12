@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>云雀商城 · 智能客服</title>
-  <link rel="stylesheet" href="/web/style.css" />
+  <link rel="stylesheet" href="/web/style.css?v=refund-progress" />
 </head>
 <body>
   <aside class="sidebar">
@@ -46,6 +46,15 @@
       <div class="model-badge" id="model-badge"></div>
     </header>
 
+    <section id="refund-panel" aria-label="我的退款审批" hidden>
+      <details>
+        <summary>退款审批 <span id="refund-summary"></span></summary>
+        <div id="refund-list"></div>
+      </details>
+      <button type="button" id="refund-refresh" aria-label="刷新退款审批进度">刷新</button>
+      <div id="refund-notice" role="status" aria-atomic="true"></div>
+    </section>
+
     <div class="messages" id="messages"></div>
 
     <div class="composer-wrap">
@@ -57,7 +66,7 @@
     </div>
   </main>
 
-  <script src="/web/app.js"></script>
+  <script src="/web/app.js?v=refund-progress"></script>
 </body>
 </html>
 

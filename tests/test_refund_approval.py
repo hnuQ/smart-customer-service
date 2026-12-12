@@ -62,6 +62,69 @@ def enable_approval(monkeypatch):
     monkeypatch.setenv("REFUND_APPROVAL_ENABLED", "true")
 
 
+async def test_customer_approval_list_survives_lost_session(enable_approval, monkeypatch):
+    from backend.server import manager
+    from backend.config import get_settings
+
+    path = "/api/refund-approvals"
+    async with client() as api:
+        assert (await api.get(path)).status_code == 401
+        for headers in (STAFF, ADMIN):
+            assert (await api.get(path, headers=headers)).status_code == 403
+        assert (await api.get(path, headers=CUSTOMER)).json() == {"approvals": []}
+        payload, approval_id = await _start_approval(api)
+        manager.remove(payload["session_id"])
+        assert (await api.get(path + "?user_id=U10001", headers=OTHER_CUSTOMER)).json() == {"approvals": []}
+        pending = await api.get(path, headers=CUSTOMER)
+        assert "no-store" in pending.headers["cache-control"]
+        [item] = pending.json()["approvals"]
+        assert set(item) == {"approval_id", "order_id", "amount", "status", "created_at", "expires_at"}
+        assert item["approval_id"] == approval_id and item["status"] == "pending"
+
+        decision = (await _decide(api, approval_id)).json()["approval"]
+        monkeypatch.setenv("REFUND_APPROVAL_ENABLED", "false")
+        get_settings.cache_clear()
+        [result] = (await api.get(path, headers=CUSTOMER)).json()["approvals"]
+        detail = (await api.get(f"{path}/{approval_id}", headers=CUSTOMER)).json()["approval"]
+        assert result == detail
+        assert set(result) == set(item) | {"ticket_id", "decided_at"}
+        assert result["ticket_id"] == decision["ticket_id"] and result["status"] == "approved"
+
+
+async def test_customer_list_checks_expiry_and_displays_newest_first(enable_approval, monkeypatch):
+    async with client() as api:
+        payload, first_id = await _start_approval(api)
+        payload["session_id"] = (await api.post("/api/sessions", headers=CUSTOMER)).json()["session_id"]
+        await api.post("/api/chat", headers=CUSTOMER, json=payload)
+        now = mock_store._approval_now()
+        monkeypatch.setattr(mock_store, "_approval_now", lambda: now + timedelta(days=2))
+        listing = (await api.get("/api/refund-approvals", headers=CUSTOMER)).json()["approvals"]
+        assert [row["status"] for row in listing] == ["expired", "expired"]
+        assert listing[1]["approval_id"] == first_id
+        assert all(row["decided_at"] and "ticket_id" not in row for row in listing)
+        assert (await _decide(api, first_id)).json()["approval"]["status"] == "expired"
+
+
+async def test_approval_progress_chat_is_read_only_in_a_new_session(enable_approval):
+    async with client() as api:
+        _, approval_id = await _start_approval(api)
+
+        async def query(headers, text):
+            session = (await api.post("/api/sessions", headers=headers)).json()["session_id"]
+            response = await api.post("/api/chat", headers=headers, json={"session_id": session, "message": text})
+            assert "event: done" in response.text and "event: tool_call" not in response.text
+            return response.text
+
+        assert "等待管理员审批" in await query(CUSTOMER, "查询退款审批进度")
+        assert ORDER_ID not in await query(OTHER_CUSTOMER, "查询退款审批进度")
+        result = (await _decide(api, approval_id)).json()["approval"]
+        reply = await query(CUSTOMER, f"查询订单 {ORDER_ID} 的退款进度")
+        assert result["ticket_id"] in reply and "已获批准" in reply
+        assert "退款已到账" not in reply
+        assert result["ticket_id"] not in await query(CUSTOMER, "查询订单 SO20260810001 的退款进度")
+        assert len(await mock_store.ticket_store.list_refund_approvals()) == 1
+
+
 async def test_pending_refund_resumes_after_restart_and_returns_one_ticket(enable_approval):
     async with client() as api:
         order_before = await mock_store.order_store.find_by_id(ORDER_ID)
@@ -123,6 +186,9 @@ async def test_terminal_approval_without_a_refund_ticket(enable_approval, monkey
         assert response.status_code == 200
         approval = response.json()["approval"]
         assert approval["status"] == expected
+        [visible] = (await api.get("/api/refund-approvals", headers=CUSTOMER)).json()["approvals"]
+        assert visible["status"] == expected
+        assert not {"failure", "detail", "decision", "decided_by", "ticket_id"} & visible.keys()
         assert approval["decided_at"]
         assert approval.get("decided_by") == (None if action == "expire" else "admin")
         assert "ticket_id" not in approval

@@ -39,26 +39,37 @@ function deferred() {
   return { promise, resolve };
 }
 
-function harness({ saved = null, historyStatus = 200, quickPrompts = [],
+function harness({ saved = null, historyStatus = 200, quickPrompts = [], approvals = () => [],
   token = "test-customer-token", snapshot, nextSnapshot, sessions = [], createGate, histories = {}, chatSessionId } = {}) {
   const ids = ["messages", "input", "send-btn", "new-session-btn", "quick-prompts",
-    "session-list", "agent-name", "agent-avatar", "model-badge", "status-dot", "status-text"];
+    "session-list", "agent-name", "agent-avatar", "model-badge", "status-dot", "status-text",
+    "refund-panel", "refund-summary", "refund-list", "refund-refresh", "refund-notice"];
   const elements = Object.fromEntries(ids.map((id) => [id, new FakeElement()]));
   const calls = [];
   let resolveHistory;
   const historyGate = new Promise((resolve) => { resolveHistory = resolve; });
   const storage = new Map(saved ? [["yk_cs_session", saved]] : []);
   if (token) storage.set("yk_cs_token", token);
+  const timers = new Set();
+  const page = { getElementById: (id) => elements[id], createElement: () => new FakeElement(),
+    addEventListener(name, fn) { this[name] = fn; } };
   const context = {
-    document: { getElementById: (id) => elements[id], createElement: () => new FakeElement() },
+    document: page,
     localStorage: {
       getItem: (key) => storage.get(key) || null,
       setItem: (key, value) => storage.set(key, value),
     },
-    Headers: global.Headers, AbortController, setTimeout,
+    Headers: global.Headers, AbortController,
+    setTimeout(fn) { timers.add(fn); return fn; },
+    clearTimeout(fn) { timers.delete(fn); },
     TextDecoder,
     fetch: async (url, opts) => {
       calls.push({ url, opts });
+      if (url === "/api/refund-approvals") {
+        const data = await approvals();
+        if (typeof data === "number") return {ok: false, status: data};
+        return {ok: true, json: async () => ({approvals: data})};
+      }
       if (url === "/api/config") {
         return { ok: true, json: async () => ({ agent_name: "小云", model_provider: "mock", model_name: "离线", quick_prompts: quickPrompts }) };
       }
@@ -96,7 +107,15 @@ function harness({ saved = null, historyStatus = 200, quickPrompts = [],
     },
   };
   vm.runInNewContext(source, context, { filename: "app.js" });
-  return { calls, elements, storage, resolveHistory };
+  return { calls, elements, storage, resolveHistory, timers, page,
+    async poll() {
+      assert.equal(timers.size, 1);
+      const [fn] = timers;
+      timers.delete(fn);
+      await fn();
+      await tick();
+    },
+  };
 }
 
 async function testNoSavedSessionSkipsHistory() {
@@ -255,11 +274,124 @@ async function testMissingHistoryCreatesReplacement() {
   assert.equal(h.elements.input.disabled, false);
 }
 
+const pending = { approval_id: "a1", order_id: "SO20260812003", status: "pending", amount: 199,
+  created_at: "2026-12-10T10:00:00+08:00", expires_at: "2026-12-11T10:00:00+08:00" };
+
+async function testApprovalRecoveredAndNotifiedOnce() {
+  let rows = [pending];
+  const h = harness({ saved: "lost", historyStatus: 404, approvals: () => rows });
+  h.resolveHistory();
+  await tick();
+  const e = h.elements;
+  assert.equal(e["refund-panel"].hidden, false);
+  assert.match(e["refund-summary"].textContent, /待审批/);
+  assert.match(e["refund-list"].innerHTML, /SO20260812003/);
+  assert.match(e["refund-list"].innerHTML, /199.00/);
+  assert.match(e["refund-list"].innerHTML, /截止/);
+  rows = [{...pending, status: "approved", ticket_id: "TK101", decided_at: pending.expires_at}];
+  await h.poll();
+  assert.equal(h.timers.size, 0);
+  assert.match(e["refund-notice"].textContent, /已通过/);
+  assert.match(e["refund-list"].innerHTML, /TK101/);
+  assert.doesNotMatch(e["refund-list"].innerHTML, /已到账/);
+  e["refund-notice"].textContent = "";
+  await e["refund-refresh"].listeners.click();
+  assert.equal(e["refund-notice"].textContent, "");
+  assert.equal(h.storage.size, 2);
+}
+
+async function testApprovalAfterChatAndTerminalStates() {
+  let rows = [];
+  const h = harness({approvals: () => rows});
+  await tick();
+  assert.equal(h.elements["refund-panel"].hidden, true);
+  rows = [pending];
+  send(h, "我想申请退款");
+  await tick();
+  assert.equal(h.elements["refund-panel"].hidden, false);
+  rows = ["rejected", "expired", "invalidated"].map((status, i) =>
+    ({...pending, status, approval_id: "a" + (i+1), order_id: "<img src=x>"}));
+  await h.poll();
+  const html = h.elements["refund-list"].innerHTML;
+  for (const label of ["未通过", "已超时", "已失效"]) assert.ok(html.includes(label));
+  assert.doesNotMatch(html, /<img/);
+  assert.equal(h.timers.size, 0);
+}
+
+async function testApprovalFailureAndAuthLoss() {
+  let response = [pending];
+  const h = harness({approvals: () => response});
+  await tick();
+  response = 503;
+  await h.poll();
+  assert.match(h.elements["refund-summary"].textContent, /重试|失败/);
+  assert.equal(h.elements.input.disabled, false);
+  response = 401;
+  await h.poll();
+  assert.equal(h.elements["refund-list"].innerHTML, "");
+  assert.equal(h.elements["refund-notice"].textContent, "");
+  assert.equal(h.timers.size, 0);
+}
+
+async function testImmediateDecisionAfterEmptyListNotifiesOnce() {
+  let rows = [];
+  const h = harness({approvals: () => rows});
+  await tick();
+  rows = [{...pending, status: "approved", ticket_id: "TK202", decided_at: pending.expires_at}];
+  send(h, "我要退款");
+  await tick();
+  const notice = h.elements["refund-notice"];
+  assert.match(notice.textContent, /SO20260812003.*已通过/);
+  notice.textContent = "";
+  await h.elements["refund-refresh"].listeners.click();
+  assert.equal(notice.textContent, "");
+  assert.equal(h.timers.size, 0);
+}
+
+async function testApprovalProgressIndependentOfChatHistory() {
+  let rows = [pending];
+  const h = harness({saved: "unavailable", historyStatus: 503, approvals: () => rows});
+  h.resolveHistory();
+  await tick();
+  assert.equal(h.elements.input.disabled, true);
+  assert.equal(h.elements["refund-panel"].hidden, false);
+  rows = [{...pending, status: "rejected"}];
+  await h.poll();
+  assert.match(h.elements["refund-notice"].textContent, /未通过/);
+  rows = [{...pending, approval_id: "a2", order_id: "SO20260810001"}];
+  await h.elements["refund-refresh"].listeners.click();
+  assert.equal(h.elements["refund-notice"].textContent, "");
+  h.page.hidden = true;
+  await h.page.visibilitychange();
+  assert.equal(h.timers.size, 0);
+  h.page.hidden = false;
+  await h.page.visibilitychange();
+  assert.equal(h.timers.size, 1);
+}
+
+async function testLateApprovalResponseDoesNotReopenPolling() {
+  const stale = deferred();
+  let response = stale.promise;
+  const h = harness({approvals: () => response});
+  await tick();
+  response = [{...pending, status: "expired"}];
+  send(h, "查询退款审批进度");
+  await tick();
+  stale.resolve([pending]);
+  await tick();
+  assert.match(h.elements["refund-summary"].textContent, /已超时/);
+  assert.equal(h.elements["refund-notice"].textContent, "");
+  assert.equal(h.timers.size, 0);
+}
+
 (async () => {
   const tests = [testNoSavedSessionSkipsHistory, testSavedSessionLoadsHistoryOnce, testInputDisabledUntilSessionReady,
     testQuickPromptWaitsForSessionReady, testSendUsesServerSessionId, testNewSessionBlocksSendingUntilCreated,
     testLatestHistoryWins, testEveryApiRequestCarriesBearerIdentity, testBrowserCredentialsAreUsedWithoutStoredToken,
-    testTemporaryHistoryFailureKeepsSession, testMissingHistoryCreatesReplacement, testHandoffRestoresAndReceivesFinalReply];
+    testTemporaryHistoryFailureKeepsSession, testMissingHistoryCreatesReplacement, testHandoffRestoresAndReceivesFinalReply,
+    testApprovalRecoveredAndNotifiedOnce, testApprovalAfterChatAndTerminalStates,
+    testApprovalFailureAndAuthLoss, testLateApprovalResponseDoesNotReopenPolling,
+    testImmediateDecisionAfterEmptyListNotifiesOnce, testApprovalProgressIndependentOfChatHistory];
   let failed = 0;
   for (const test of tests) {
     try {
