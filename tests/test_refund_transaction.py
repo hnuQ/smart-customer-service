@@ -137,6 +137,16 @@ async def test_retry_after_rollback_succeeds_without_duplicate(isolated_store, m
     assert orders[0]["status"] == "退款中"
 
 
+async def test_refund_routes_to_configured_team(isolated_store, monkeypatch):
+    from backend.config import get_settings
+
+    monkeypatch.setenv("DEMO_AUTH_ENABLED", "false")
+    monkeypatch.setenv("STAFF_TOKEN", "")
+    monkeypatch.setenv("STAFF_ACCOUNTS", '{"alice":{"token":"test","groups":["returns"]}}')
+    get_settings.cache_clear()
+    assert (await _apply())["group"] == "returns"
+
+
 async def test_refund_persists_operation_id_and_owner(isolated_store):
     ticket = await _apply()
     tickets, _ = await _snapshot(isolated_store)

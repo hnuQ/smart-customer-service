@@ -5,7 +5,7 @@ from contextlib import closing
 import uuid
 
 from ..telemetry import operation
-from ..auth import can_access_ticket
+from ..auth import can_access_ticket, default_ticket_group
 from . import business_db, mock_store
 
 TICKETS = ("tickets.json", "ticket_id")
@@ -28,7 +28,7 @@ def begin(session_id, user_id, reason, messages):
         tid = "TK" + uuid.uuid4().hex[:10].upper()
         session = dict(session_id=session_id, user_id=user_id, ticket_id=tid, handoff=WAITING,
                        messages=messages, created_at=now, updated_at=now, revision=1)
-        ticket = dict(ticket_id=tid, session_id=session_id, user_id=user_id, group="after_sales_a",
+        ticket = dict(ticket_id=tid, session_id=session_id, user_id=user_id, group=default_ticket_group(),
                       title="转人工客服请求", detail=reason, category="other", priority="high",
                       status="待处理", assignee="", created_at=now, handoff=WAITING)
         business_db.insert(db, TICKETS[0], tid, ticket)

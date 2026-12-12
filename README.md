@@ -1,8 +1,8 @@
 # 云雀商城 toC 智能客服系统
 
-基于 [AgentScope 2.0](https://github.com/agentscope-ai/agentscope) SDK 层构建的面向 C 端消费者的智能客服系统。后端使用 AgentScope 的 `Agent` / `FunctionTool` / `ChatModelBase` / `AgentState` 编排完整「意图识别 → 思考 → 工具调用 → 回复」链路，前端通过 SSE 实时流式展示思考过程、工具调用与回复增量。
+基于 [AgentScope 2.0](https://github.com/agentscope-ai/agentscope) 的商城客服系统，通过 SSE 展示回复增量、工具状态和人工接管进度。
 
-> 开箱即用：**无需任何 API Key**，内置离线规则模型即可完整体验（见下方 [快速开始](#快速开始)）。配置 `DASHSCOPE_API_KEY` 后即可切换到通义千问。
+> 本机离线演示无需模型 API Key。请先按[快速开始](#快速开始)启用演示身份，默认关闭。
 
 ---
 
@@ -10,12 +10,12 @@
 
 - **售前 / 售中 / 售后全流程客服**：浏览商品、查询详情、加购物车、查看购物车、下单、支付，以及查订单、查物流、查用户会员（积分 / 优惠券 / 会员等级）、FAQ 政策问答、申请退款退货、取消订单、创建售后工单、转人工，形成「逛 → 买 → 支付 → 售后」电商闭环。
 - **真实工具调用**：涉及订单 / 物流 / 退款 / 用户信息时，智能体强制调用查询类工具（`is_read_only=True`），不编造数据；写操作（退款 / 取消 / 建工单）需向用户说明并征得同意。
-- **数据落地**：业务数据以 JSON 文件模拟电商后台，接口与真实订单中台对齐，替换实现即可接入真实系统（见 [接入真实中台](#接入真实中台)）。
+- **数据落地**：订单、工单、退款审批与人工会话使用 SQLite，商品、用户、购物车与 FAQ 使用 JSON。
 - **三档模型**：`dashscope`（通义千问）/ `openai`（任意 OpenAI 兼容端点）/ `mock`（内置离线规则模型）。
 - **多会话隔离**：每会话持有独立 Agent，上下文保存在 `AgentState.context`，含 LRU 淘汰与闲置回收。
-- **管理后台**：运营 / 人工客服可在 `http://127.0.0.1:8000/admin` 查看会话、处理工单、维护 FAQ 知识库、浏览订单与用户。
-- **流式体验**：SSE 实时推送 `thinking / delta / tool_call / tool_call_args / tool_result / done / hint / error` 事件；前端展示思考折叠区、工具卡片、会话侧边栏。
-- **调试平台（Fire Trace）**：`/debug` 把每条消息的推理链路完整可视化——推理步骤流水线、Trace 列表、调用树、火焰图（单条 / 聚合）、瀑布时间线（见 [调试平台（Fire Trace）](#调试平台fire-trace)）。
+- **管理后台**：客服按组处理工单，管理员可查看全局会话、维护知识库和商品、审批退款。
+- **流式体验**：聊天页展示回复和工具状态，人工接管后同步客服消息。
+- **调试平台（Fire Trace）**：管理员可通过调用树、火焰图和瀑布图查看耗时与状态。
 
 ## 演示场景
 
@@ -40,7 +40,7 @@
 
 ### 1. 创建虚拟环境并安装依赖
 
-需要 Python 3.10+。项目依赖见 `requirements.txt`（核心为 `agentscope>=2.0.6`、`fastapi`、`uvicorn`、`httpx`、`pytest`）。
+回归环境使用 Windows、Python 3.13.5 和 Node.js 24.11.0。以下激活命令按操作系统二选一。
 
 ```bash
 python -m venv .venv
@@ -49,12 +49,37 @@ python -m venv .venv
 # macOS / Linux
 source .venv/bin/activate
 
-pip install -r requirements.txt
+python -m pip install -r requirements.txt -c requirements-test.lock
 ```
 
-### 2.（可选）配置模型
+### 2. 配置身份和模型
 
-默认使用内置离线 mock 模型，无需任何配置即可体验完整流程。若想使用真实大模型，复制 `.env.example` 为 `.env` 并按需填写：
+首次使用时将 `.env.example` 复制为 `.env`，保留已有的本机配置。本机演示设置以下三项。
+
+```dotenv
+HOST=127.0.0.1
+MODEL_PROVIDER=mock
+DEMO_AUTH_ENABLED=true
+```
+
+浏览器使用 HTTP Basic，用户名可填角色名，密码填对应令牌。不同角色请用不同浏览器配置文件，以免复用登录信息。API 也支持 `Authorization: Bearer <令牌>`。
+
+| 入口 | 本机演示密码 | 可用范围 |
+| --- | --- | --- |
+| `/chat` | `demo-customer-a` 或 `demo-customer-b` | 分别对应 U10001、U10002，仅访问自己的会话和业务数据 |
+| `/admin` | `demo-staff-a` 或 `demo-staff-b` | 分别处理 after_sales_a、after_sales_b 组工单 |
+| `/admin`、`/debug` | `demo-admin` | 全局管理、退款审批和 Fire Trace |
+
+非演示环境保持 `DEMO_AUTH_ENABLED=false`。在 `.env` 中为各身份设置互不重复的随机令牌，以下仅示意格式。客户 ID 须对应已有用户。
+
+```dotenv
+CUSTOMER_TOKENS='{"U10001":"<客户令牌>"}'
+STAFF_ACCOUNTS='{"alice":{"token":"<客服令牌>","groups":["returns"]}}'
+STAFF_GROUPS=returns
+ADMIN_TOKEN=<管理员令牌>
+```
+
+使用真实模型时按需填写以下配置，演示令牌仅在 mock 模式下生效。
 
 ```ini
 # ===== 主模型配置 =====
@@ -82,7 +107,7 @@ FALLBACK_TIMEOUT_SECONDS=30     # 主模型超时阈值（秒）
 ### 3. 启动服务
 
 ```bash
-python run.py                    # 使用 .env / 环境变量配置（默认 0.0.0.0:8000）
+python run.py --host 127.0.0.1
 python run.py --port 9000        # 自定义端口
 ```
 
@@ -95,30 +120,25 @@ python run.py --port 9000        # 自定义端口
 | `Agent` | `backend/agent_factory.py` | 每个会话一个 Agent，驱动推理-行动循环；`system_prompt`、`model`、`toolkit`、`state` 注入 |
 | `ChatModelBase` | `backend/models.py`、`backend/mock_model.py` | 三档模型统一实现 `ChatModelBase` 契约；离线模型产出 `is_last=False` 增量块，由框架自动累积补发 `is_last=True` |
 | `FunctionTool` / `Toolkit` | `backend/tools/` | 通过标准 docstring `Args:` 段自动解析工具 schema；`is_read_only` 标记只读查询工具 |
-| `AgentState` | `backend/session_manager.py` | 每会话独立 `AgentState`，`context` 即对话历史；权限上下文用 `PermissionMode.BYPASS`（服务端托管） |
-| 事件流 | `backend/service.py` | 订阅 `TextBlockDeltaEvent` / `ThinkingBlockDeltaEvent` / `ToolCall*Event` / `ToolResultEndEvent` / `ReplyEndEvent` 等并翻译为 SSE |
+| `AgentState` | `backend/session_manager.py` | 每会话独立上下文，身份由服务端注入 |
+| 事件流 | `backend/service.py` | 将允许公开的事件字段转换为 SSE |
 | RAG 知识库 | `backend/tools/knowledge.py` | 本地关键词 + 字符二元组相似度实现，签名与外部向量库兼容，可替换为 Qdrant / Milvus + Embedding |
 
 ## 推理步骤图解
 
-每条用户消息都会走一遍「推理-行动（ReAct）」循环，调试平台把循环中的每一阶段记录为 span / event：
+以下是一次调用业务工具的典型路径。已转人工的会话由接管流程处理。
 
 ```mermaid
 flowchart TD
-    A["用户消息 POST /api/chat"] --> B["handle_chat：创建 Trace 与根 span"]
-    B --> C{"模型推理 第 i 轮"}
-    C -->|"ThinkingBlockDeltaEvent"| D["thinking span：思维链增量"]
-    D --> C
-    C -->|"ToolCall 事件"| E["tool span：工具调用（参数流式接收）"]
-    E -->|"ToolResultEndEvent"| F["tool_exec span：真实业务查询（JSON 数据仓库）"]
-    F -->|"结果回填上下文"| C
-    C -->|"TextBlockDeltaEvent"| G["text span：回复文本增量 → SSE delta"]
-    G -->|"ReplyEndEvent"| H["reply_end 事件：本轮结束"]
-    B -.->|"SSE 事件流"| I["聊天页实时渲染：思考 / 工具卡片 / 回复"]
-    B -.->|"span / event 写入 TraceStore"| J["调试平台：调用树 / 火焰图 / 瀑布"]
+    A["POST /api/chat"] --> B["Agent"]
+    B --> C["工具调用"]
+    C --> D["存储操作"]
+    D --> B
+    B --> E["SSE 回复与工具状态"]
+    A -.-> F["标准 Span → Fire Trace"]
 ```
 
-- **span**（有起止时间）：`root → agent → thinking / text / tool → tool_exec`，构成调用树与火焰图。
+- **Span** 记录请求、Agent、工具和存储操作的层级、状态与耗时。
 - **event**（瞬时打点）：如 `reply_end`，画在瀑布时间线上。
 - 一轮对话可能包含多次「思考 → 工具」循环（例如「查订单 → 退款」为两轮循环）。
 
@@ -139,8 +159,8 @@ flowchart TD
 │   ├── schemas.py           # Pydantic 接口模型
 │   ├── config.py            # .env 配置加载
 │   ├── tools/               # 17 个业务工具（含购物：商品/购物车/下单/支付）
-│   ├── store/               # JSON 数据仓库（订单/用户/FAQ/工单/商品/购物车）
-│   └── data/                # JSON 演示数据
+│   ├── store/               # SQLite 事务、人工接管及 JSON 仓库
+│   └── data/                # JSON 种子与运行时 business.sqlite3
 ├── web/                     # 前端：聊天页（index.html / app.js / style.css）、
 │   │                        # 管理后台（admin.html / admin.js / admin.css）、
 │   │                        # 调试平台（debug.html / debug.js / debug.css）
@@ -154,22 +174,21 @@ flowchart TD
 
 C 端聊天页之外，还提供一个面向运营 / 人工客服的管理后台，地址 `http://127.0.0.1:8000/admin`（聊天页底部有入口，后台左侧可返回聊天页）。
 
-- **概览**：实时统计当前会话、已转人工、工单（总数 / 待处理 / 已完成）、订单数、用户数。
-- **会话监控**：查看所有进行中的客服会话与对话历史（含思考过程与工具调用），每 15 秒自动刷新。
-- **工单中心**：查看用户通过转人工 / 投诉 / 售后产生的工单，支持改状态（待处理 / 处理中 / 已完成 / 已转人工）、指派受理人、填写回复。
-- **FAQ 管理**：知识库增删改查，改动即时生效，可显著影响机器人的政策类回答。
-- **商品管理**：商品库增删改查，改动即时生效，供机器人推荐与加购使用。
-- **订单 / 用户**：浏览演示数据，便于核对与测试。
+- **客服**可查看本组工单，认领、回复和关闭人工会话。只有当前接管人能回复和关闭。
+- **管理员**可查看全局会话、订单与用户，维护 FAQ 和商品，为未分组的普通工单分配有效组。分组不会补写客户归属。
+- **路由**对普通、转人工和退款工单生效。按 `STAFF_GROUPS` 顺序选择首个有效组，默认优先 `after_sales_a`。未命中且仅有一个有效组时使用该组，否则保留为空，由管理员处理。人工工单需直接认领。既有工单不自动改组。
+- **组权限**来自 `STAFF_ACCOUNTS` 的账号组。兼容单账号模式下，设置 `STAFF_TOKEN` 会把 `STAFF_GROUPS` 中的所有组授予该账号。只用多账号模式时请留空 `STAFF_TOKEN`。
+- **退款审批**默认关闭。设置 `REFUND_APPROVAL_ENABLED=true` 后由管理员在工单中心审批，等待期为 24 小时，访问时检查过期。通过后创建退款工单，同一操作重试返回原工单，不执行真实打款。
 
-后台数据复用 `backend/store` 的 JSON 仓库，会话数据来自内存 SessionManager。
+普通会话保存在内存中。人工接管记录、工单和审批状态保存在 `backend/data/business.sqlite3`，重启后可恢复。
 
 ## 调试平台（Fire Trace）
 
-地址 `http://127.0.0.1:8000/debug`（聊天页底栏与后台页脚均有入口）。面向学习与调试：把每次对话的推理链路完整可视化。数据来自内存 `TraceStore`（`backend/tracing.py`），随进程存在，无需数据库。
+管理员访问 `http://127.0.0.1:8000/debug`。Fire Trace 使用进程内 `TraceStore`。如需导出标准 Span，将 `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` 设为完整的 OTLP HTTP 地址（含 `/v1/traces`）。
 
-- **推理总览**：统计卡片（trace 总数 / 成功率 / 平均耗时 / 平均 TTFT）、ReAct 推理步骤流水线图、工具调用耗时榜，一键「再来一条」产生新 trace。
-- **Trace 列表**：按时间倒序的全部 trace，支持按消息文字 / 工具名 / trace_id 搜索与按会话过滤，点击即联动右侧视图。
-- **调用树**：span 层级树（`root → agent → thinking / tool → tool_exec`），逐节点展示耗时、状态与参数 / 结果详情。
+- **推理总览**：查看成功率、耗时、首个增量延迟和工具耗时榜。
+- **Trace 列表**：选择一次请求查看详情。
+- **调用树**：展示层级、耗时与状态，不展示消息正文、思维链、工具参数或原始结果。
 - **火焰图**：单条 trace 的火焰图，或把最近 N 条按 `(kind, name)` 路径聚合成一张全局火焰图，条宽即耗时占比。
 - **瀑布时间线**：span 甘特条 + `reply_end` 等瞬时事件打点，直观看到 TTFT 与各工具耗时在整轮中的位置。
 
@@ -192,7 +211,12 @@ C 端聊天页之外，还提供一个面向运营 / 人工客服的管理后台
 | `GET` | `/api/config` | 前端初始化配置（智能体名、品牌名、快捷问题等） |
 | `POST` | `/api/sessions` | 创建会话，返回 `session_id` |
 | `GET` | `/api/sessions` | 列出会话（含消息数、预览、是否已转人工） |
-| `GET` | `/api/sessions/{id}/history` | 回放某会话历史消息（含思考与工具调用） |
+| `GET` | `/api/sessions/{id}/history` | 本人会话的可见历史 |
+| `GET` | `/api/sessions/{id}/events` | 人工会话更新流，可传 `after` 续接 |
+| `GET` | `/api/tickets/{id}` | 本人工单 |
+| `GET` | `/api/refund-approvals/{id}` | 本人退款审批进度 |
+| `POST` | `/api/admin/refund-approvals/{id}` | 管理员审批 |
+| `POST` | `/api/admin/tickets/{id}/handoff` | 查看、认领、回复或结束人工会话 |
 | `POST` | `/api/chat` | 发送消息，返回 SSE 事件流 |
 | `GET` | `/api/admin/stats` | 后台概览统计 |
 | `GET` | `/api/admin/sessions` | 后台：会话监控，含 `/sessions/{id}/history` |
@@ -215,28 +239,29 @@ C 端聊天页之外，还提供一个面向运营 / 人工客服的管理后台
 SSE 事件（`event:` + `data:` JSON）：
 
 - `meta`：会话 / 智能体元信息
-- `thinking`：思考增量
 - `delta`：回复文本增量
-- `tool_call` / `tool_call_args` / `tool_result`：工具调用与结果
-- `done` / `error` / `hint` / `confirm_required`：结束与状态
+- `tool_call` / `tool_result`：调用 ID、工具名，结果事件另含状态
+- `handoff`：人工接管状态及可见消息
+- `done` / `error` / `confirm_required`：结束、错误或确认提示
 
 ## 测试
 
 ```bash
-pytest -v
+python -m pip check
+python -m pytest -q
+node --test tests/*.js
 ```
 
-`tests/test_flow.py` 使用离线 mock 模型，无需网络 / API Key。覆盖：物流查询、退款链路（含店铺数据落库校验）、FAQ 检索、转人工、购物下单支付、多轮对话追问（指代实体继承、短句确认、裸数字应答）、多条件选品（如“300以内的耳机”价格上限过滤）、`/api/config`、`/api/chat` SSE 与 `/api/debug/*` 调试接口冒烟。测试通过 `autouse` fixture 自动备份并还原 `backend/data/` 下的 JSON，不会污染演示数据。
+PR 自动回归在 Windows 上使用上述版本和 `requirements-test.lock` 约束。后端使用 mock 模型和临时数据目录，覆盖身份隔离、分组、接管、审批、并发重试、回滚与追踪。前端测试无需安装 npm 包。
 
 ## 接入真实中台
 
-业务数据全部通过 `backend/store/mock_store.py` 暴露（`order_store` / `user_store` / `faq_store` / `ticket_store` / `product_store` / `cart_store`，均为读-改-写 + 文件锁的 JSON 实现）。接入真实电商后台时，保持各 `Store` 的方法签名不变，将内部实现替换为对真实数据库 / 中台网关的调用即可，工具层与智能体层无需改动。
+订单和工单的 JSON 仅在对应集合首次初始化时导入。接入中台时需同时核对 `backend/store/mock_store.py`、`business_db.py` 和 `handoff.py`，保留归属校验、事务边界与幂等约束。
 
 若需线上向量检索 FAQ，可将 `backend/tools/knowledge.py` 的 `search_faq` 实现替换为 AgentScope RAG（Qdrant / Milvus + Embedding 模型）。
 
 ## 隐私与安全
 
 - 只读查询工具（查订单 / 物流 / 用户 / FAQ）与写操作工具（退款 / 取消 / 建工单 / 转人工）分离。
-- 服务端以 `PermissionMode.BYPASS` 托管工具调用，C 端用户无需逐条确认，但退款 / 取消等写操作由提示词约束先征得用户同意。
-- 不向用户复述完整手机号等敏感信息，仅展示后四位。
-- 生产部署建议：为 `/api/chat` 增加鉴权、限流与会话级校验；`MAX_SESSIONS` / `SESSION_TTL_MINUTES` 可按需调整。
+- 仅 mock 演示模式使用 `PermissionMode.BYPASS`，其他模式使用 `DONT_ASK` 和明确的工具许可规则。手机号后四位不能替代认证。
+- 部署时关闭演示身份，启用 HTTPS 和限流，按需设置 `ALLOWED_ORIGINS`。请勿提交 `.env` 或运行时数据库。

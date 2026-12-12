@@ -65,6 +65,18 @@ def identity_from_state(state) -> AuthContext:
     return AuthContext.from_dict(raw)
 
 
+def _staff_accounts():
+    for staff_id, account in get_settings().staff_accounts.items():
+        if not isinstance(account, dict):
+            continue
+        token, groups = account.get("token"), account.get("groups")
+        if not isinstance(token, str) or not token.strip() or not isinstance(groups, list):
+            continue
+        valid = tuple(dict.fromkeys(g.strip() for g in groups if isinstance(g, str) and g.strip()))
+        if valid:
+            yield staff_id, token, valid
+
+
 async def require_identity(
     request: Request,
     basic: HTTPBasicCredentials | None = Depends(_basic),
@@ -84,9 +96,9 @@ async def require_identity(
         return _DEMO_IDENTITIES[token]
     if settings.admin_token and token == settings.admin_token:
         return AuthContext("admin", "admin")
-    for staff_id, account in settings.staff_accounts.items():
-        if token and token == account.get("token"):
-            return AuthContext("staff", staff_id, groups=tuple(account["groups"]))
+    for staff_id, configured, groups in _staff_accounts():
+        if token == configured:
+            return AuthContext("staff", staff_id, groups=groups)
     if settings.staff_token and token == settings.staff_token:
         return AuthContext("staff", settings.staff_id, groups=settings.staff_groups)
     from .store.mock_store import user_store
@@ -142,6 +154,17 @@ def can_access_ticket(identity: AuthContext, ticket: dict) -> bool:
 def assignable_ticket_groups() -> list[str]:
     settings = get_settings()
     groups = set(settings.staff_groups) if settings.staff_token else set()
+    for _, _, assigned in _staff_accounts():
+        groups.update(assigned)
     if settings.demo_auth_enabled and settings.model_provider == "mock":
         groups.update(group for identity in _DEMO_IDENTITIES.values() for group in identity.groups)
     return sorted(groups)
+
+
+def default_ticket_group() -> str:
+    """仅在有效客服组内按配置顺序路由，无法确定时留给管理员。"""
+    available = assignable_ticket_groups()
+    for group in get_settings().staff_groups:
+        if group in available:
+            return group
+    return available[0] if len(available) == 1 else ""

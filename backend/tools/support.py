@@ -63,7 +63,6 @@ async def create_ticket(
         category=category,
         contact=contact,
         user_id=identity.user_id,
-        group="after_sales_a",
     )
     return {
         "success": True,
