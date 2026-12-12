@@ -9,6 +9,7 @@ from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from typing import Any
 
+from ..auth import default_ticket_group
 from ..telemetry import operation
 from . import business_db
 
@@ -370,7 +371,7 @@ class TicketStore:
         order_id: str = "",
         priority: str = "normal",
         user_id: str = "",
-        group: str = "after_sales_a",
+        group: str | None = None,
     ) -> dict:
         ticket = {
             "ticket_id": "TK" + uuid.uuid4().hex[:10].upper(),
@@ -381,7 +382,7 @@ class TicketStore:
             "order_id": order_id,
             "priority": priority,
             "user_id": user_id,
-            "group": group,
+            "group": default_ticket_group() if group is None else group,
             "status": "待处理",
             "created_at": now_cn(),
         }
@@ -459,7 +460,7 @@ class TicketStore:
         ticket = {
             "ticket_id": "TK" + uuid.uuid4().hex[:10].upper(), "title": title,
             "detail": detail, "category": "refund", "contact": "", "order_id": order["order_id"],
-            "priority": "high", "user_id": order["user_id"], "group": "after_sales_a",
+            "priority": "high", "user_id": order["user_id"], "group": default_ticket_group(),
             "refund_operation_id": operation_id, "amount": order["amount"],
             "status": "待处理", "created_at": now_cn(),
         }
