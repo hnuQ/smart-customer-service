@@ -496,12 +496,17 @@ class TicketStore:
         business_db.insert(db, "refund_operations", operation_id, {"session_id": session_id, "ticket": ticket})
         return ticket
 
-    async def list_refund_approvals(self) -> list[dict]:
+    async def list_refund_approvals(self, *, user_id: str | None = None) -> list[dict]:
+        """按提交时间倒序读取。仅管理员列表省略客户范围。"""
         def read():
             with business_db.transaction(_DATA_DIR) as db:
                 now = _approval_now()
-                rows = db.execute("SELECT data FROM records WHERE collection=? ORDER BY rowid DESC",
-                                  (_REFUND_APPROVALS,)).fetchall()
+                query = "SELECT data FROM records WHERE collection=?"
+                params = [_REFUND_APPROVALS]
+                if user_id is not None:
+                    query += " AND json_extract(data, '$.user_id')=?"
+                    params.append(user_id)
+                rows = db.execute(query + " ORDER BY rowid DESC", params).fetchall()
                 return [_expire_refund_approval(db, json.loads(row[0]), now) for row in rows]
 
         return await asyncio.to_thread(read)

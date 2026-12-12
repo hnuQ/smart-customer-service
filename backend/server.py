@@ -145,15 +145,29 @@ async def customer_ticket(ticket_id: str, identity=Depends(require_customer)) ->
     return {"ticket": {k: ticket[k] for k in fields if k in ticket}}
 
 
+def _customer_approval(approval: dict) -> dict:
+    fields = ("approval_id", "order_id", "amount", "status", "created_at", "expires_at", "decided_at", "ticket_id")
+    return {field: approval[field] for field in fields if field in approval}
+
+
+@app.get("/api/refund-approvals")
+async def customer_refund_approvals(response: Response, identity=Depends(require_customer)) -> dict:
+    from .store.mock_store import ticket_store
+
+    response.headers["Cache-Control"] = "no-store"
+    approvals = await ticket_store.list_refund_approvals(user_id=identity.user_id)
+    return {"approvals": [_customer_approval(item) for item in approvals]}
+
+
 @app.get("/api/refund-approvals/{approval_id}")
-async def customer_refund_approval(approval_id: str, identity=Depends(require_customer)) -> dict:
+async def customer_refund_approval(approval_id: str, response: Response, identity=Depends(require_customer)) -> dict:
     from .store.mock_store import ticket_store
 
     approval = await ticket_store.refund_approval(approval_id, identity.user_id)
     if approval is None:
         raise HTTPException(status_code=404, detail="退款审批不存在")
-    fields = ("approval_id", "order_id", "amount", "status", "created_at", "expires_at", "decided_at", "ticket_id")
-    return {"approval": {field: approval[field] for field in fields if field in approval}}
+    response.headers["Cache-Control"] = "no-store"
+    return {"approval": _customer_approval(approval)}
 
 
 class ChatResponse(StreamingResponse):

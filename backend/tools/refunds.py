@@ -225,19 +225,48 @@ async def replay_refund(state: AgentState, message: Msg) -> str | None:
     return _record_refund_result(state, message, confirmation, outcome)["message"]
 
 
+_APPROVAL_SUMMARY = {
+    "pending": "退款申请已提交，等待管理员审批",
+    "rejected": "退款申请未获批准",
+    "expired": "退款审批已超时",
+    "invalidated": "订单已变化，退款申请无法继续",
+    "approved": "退款申请已获批准",
+}
+_PROGRESS_QUERY = re.compile(
+    r"(?:请)?(?:查询|查看|查一下)?\s*(?:订单\s*)?(?:(SO\d{8,})\s*)?的?退款(?:审批)?(?:进度|状态)[？?。]?",
+    re.IGNORECASE,
+)
+
+
+async def refund_progress(state, text: str) -> str | None:
+    """只处理明确的进度查询，不经过模型或退款写入工具。"""
+    match = _PROGRESS_QUERY.fullmatch(text.strip())
+    if not match:
+        return None
+    identity = identity_from_state(state)
+    approvals = await ticket_store.list_refund_approvals(user_id=identity.user_id)
+    if match[1]:
+        approvals = [a for a in approvals if a["order_id"] == match[1].upper()]
+    if not approvals:
+        return "当前账号未查到对应的退款审批记录。"
+    lines = []
+    for item in approvals[:3]:
+        line = f"订单 {item['order_id']} · {_APPROVAL_SUMMARY[item['status']]}。"
+        if item.get("ticket_id"):
+            line += f"工单 {item['ticket_id']} 已创建，实际到账情况请以支付渠道为准。"
+        lines.append(line)
+    if len(approvals) > 3:
+        lines.append("这里只展示最近 3 笔，展开聊天页的「退款审批」可查看全部记录。")
+    return "\n".join(lines)
+
+
 def _record_refund_result(state, message, confirmation, outcome):
     if state.middle_context.get(_PENDING_KEY) == confirmation:
         state.middle_context.pop(_PENDING_KEY)
     if "approval_id" in outcome:
         approval_id = outcome["approval_id"]
         status = outcome["status"]
-        summary = {
-            "pending": "退款申请已提交，等待管理员审批",
-            "rejected": "退款申请未获批准",
-            "expired": "退款审批已超时",
-            "invalidated": "订单已变化，退款申请无法继续",
-            "approved": "退款申请已获批准",
-        }[status]
+        summary = _APPROVAL_SUMMARY[status]
         result = {
             "success": status in {"pending", "approved"},
             "approval_id": approval_id,

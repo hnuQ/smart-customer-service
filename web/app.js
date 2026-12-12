@@ -87,6 +87,79 @@
     return res.json();
   }
 
+  // 审批属于当前登录账号，不依赖旧会话 ID 或助手消息正文。
+  const refundLabels = {
+    pending: "待审批", approved: "已通过", rejected: "未通过",
+    expired: "已超时", invalidated: "已失效",
+  };
+  let refundStatuses = new Map();
+  let refundTimer;
+  let refundRequest = 0;
+
+  function refundRow(item) {
+    const pending = item.status === "pending";
+    const date = new Date(pending ? item.expires_at : item.decided_at);
+    const time = Number.isNaN(date.getTime()) ? "" :
+      (pending ? "截止 " : "处理于 ") + date.toLocaleString("zh-CN", {hour12: false});
+    const hints = {
+      pending: "审批完成后会在此提醒，请勿重复申请。",
+      approved: "已创建退款工单，实际到账情况请以支付渠道为准。",
+      rejected: "如有疑问，可联系人工客服。",
+      expired: "可重新查询退款资格后再申请。",
+      invalidated: "订单已变化，请重新核对订单。",
+    };
+    return '<article class="refund-row"><div><strong>' + escapeHtml(item.order_id) +
+      '</strong> · ¥' + Number(item.amount).toFixed(2) + '<b data-status="' + escapeHtml(item.status) +
+      '">' + escapeHtml(refundLabels[item.status] || "状态待更新") + '</b></div><p>' +
+      escapeHtml(hints[item.status] || "") + '</p><small>' + escapeHtml(time) +
+      (item.ticket_id ? " · 工单 " + escapeHtml(item.ticket_id) : "") +
+      '</small><small>审批编号 ' + escapeHtml(item.approval_id) + '</small></article>';
+  }
+
+  async function refreshRefunds() {
+    clearTimeout(refundTimer);
+    const request = ++refundRequest;
+    if (document.hidden) return;
+    const panel = $("refund-panel");
+    const summary = $("refund-summary");
+    const list = $("refund-list");
+    const notice = $("refund-notice");
+    try {
+      const {approvals} = await api("/api/refund-approvals", {cache: "no-store"});
+      if (request !== refundRequest) return;
+      const pending = approvals.filter(a => a.status === "pending");
+      const completed = approvals.filter(a => a.status !== "pending" &&
+        refundStatuses.get(a.approval_id) === "pending");
+      refundStatuses = new Map(approvals.map(a => [a.approval_id, a.status]));
+      panel.hidden = !approvals.length;
+      if (!approvals.length) {
+        list.innerHTML = summary.textContent = notice.textContent = "";
+        return;
+      }
+      summary.textContent = pending.length ? pending.length + " 笔待审批" :
+        "最近一笔" + refundLabels[approvals[0].status];
+      const html = approvals.map(refundRow).join("");
+      if (list.innerHTML !== html) list.innerHTML = html;
+      if (completed.length) {
+        notice.textContent = completed.length === 1 ?
+          "订单 " + completed[0].order_id + " 的退款审批" + refundLabels[completed[0].status] :
+          completed.length + " 笔退款审批有新结果，请展开查看。";
+      }
+      if (pending.length) refundTimer = setTimeout(refreshRefunds, 10000);
+    } catch (error) {
+      if (request !== refundRequest) return;
+      if (error.status === 401 || error.status === 403) {
+        refundStatuses.clear();
+        panel.hidden = true;
+        list.innerHTML = summary.textContent = notice.textContent = "";
+        return;
+      }
+      panel.hidden = false;
+      summary.textContent = "更新失败，稍后重试";
+      refundTimer = setTimeout(refreshRefunds, 30000);
+    }
+  }
+
   // ---------------- 渲染 ----------------
   function setStatus(online, text) {
     el.statusDot.classList.toggle("online", online);
@@ -289,6 +362,7 @@
         renderBubble(slot);
         setSendDisabled(false);
         refreshSessions();
+        refreshRefunds();
       });
   }
 
@@ -354,6 +428,7 @@
     resetHandoff();
     state.sessionId = r.session_id;
     localStorage.setItem(LS_KEY, r.session_id);
+    if (state.ready) refreshRefunds();
     el.messages.innerHTML = "";
     showEmptyHint();
   }
@@ -369,6 +444,7 @@
       state.sessionId = id;
       if (r.handoff) showHandoff(r); else renderHistory(r.messages || []);
       localStorage.setItem(LS_KEY, id);
+      refreshRefunds();
       setStatus(true, handoff?.handoff || "在线");
       refreshSessions();
     } catch (_) {
@@ -483,6 +559,9 @@
     state.ready = true;
     setSendDisabled(false);
     refreshSessions();
+    $("refund-refresh").addEventListener("click", refreshRefunds);
+    document.addEventListener("visibilitychange", refreshRefunds);
+    refreshRefunds();
     setStatus(true, handoff?.handoff || "在线");
 
     el.newSession.addEventListener("click", async () => {
