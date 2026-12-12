@@ -92,7 +92,8 @@
     pending: "待审批", approved: "已通过", rejected: "未通过",
     expired: "已超时", invalidated: "已失效",
   };
-  let refundStatuses = new Map();
+  // 首次成功查询只建立基线，之后也要提醒两次刷新之间已处理的新申请。
+  let refundStatuses = null;
   let refundTimer;
   let refundRequest = 0;
 
@@ -128,8 +129,12 @@
       const {approvals} = await api("/api/refund-approvals", {cache: "no-store"});
       if (request !== refundRequest) return;
       const pending = approvals.filter(a => a.status === "pending");
-      const completed = approvals.filter(a => a.status !== "pending" &&
-        refundStatuses.get(a.approval_id) === "pending");
+      const completed = refundStatuses ? approvals.filter(a =>
+        a.status !== "pending" && refundStatuses.get(a.approval_id) !== a.status) : [];
+      if (refundStatuses && (refundStatuses.size !== approvals.length ||
+          approvals.some(a => !refundStatuses.has(a.approval_id)))) {
+        notice.textContent = "";
+      }
       refundStatuses = new Map(approvals.map(a => [a.approval_id, a.status]));
       panel.hidden = !approvals.length;
       if (!approvals.length) {
@@ -149,7 +154,7 @@
     } catch (error) {
       if (request !== refundRequest) return;
       if (error.status === 401 || error.status === 403) {
-        refundStatuses.clear();
+        refundStatuses = null;
         panel.hidden = true;
         list.innerHTML = summary.textContent = notice.textContent = "";
         return;
@@ -524,6 +529,9 @@
 
   async function init() {
     setSendDisabled(true);
+    $("refund-refresh").addEventListener("click", refreshRefunds);
+    document.addEventListener("visibilitychange", refreshRefunds);
+    refreshRefunds();
     try {
       state.config = await api("/api/config");
     } catch (_) {
@@ -559,9 +567,6 @@
     state.ready = true;
     setSendDisabled(false);
     refreshSessions();
-    $("refund-refresh").addEventListener("click", refreshRefunds);
-    document.addEventListener("visibilitychange", refreshRefunds);
-    refreshRefunds();
     setStatus(true, handoff?.handoff || "在线");
 
     el.newSession.addEventListener("click", async () => {

@@ -333,6 +333,42 @@ async function testApprovalFailureAndAuthLoss() {
   assert.equal(h.timers.size, 0);
 }
 
+async function testImmediateDecisionAfterEmptyListNotifiesOnce() {
+  let rows = [];
+  const h = harness({approvals: () => rows});
+  await tick();
+  rows = [{...pending, status: "approved", ticket_id: "TK202", decided_at: pending.expires_at}];
+  send(h, "我要退款");
+  await tick();
+  const notice = h.elements["refund-notice"];
+  assert.match(notice.textContent, /SO20260812003.*已通过/);
+  notice.textContent = "";
+  await h.elements["refund-refresh"].listeners.click();
+  assert.equal(notice.textContent, "");
+  assert.equal(h.timers.size, 0);
+}
+
+async function testApprovalProgressIndependentOfChatHistory() {
+  let rows = [pending];
+  const h = harness({saved: "unavailable", historyStatus: 503, approvals: () => rows});
+  h.resolveHistory();
+  await tick();
+  assert.equal(h.elements.input.disabled, true);
+  assert.equal(h.elements["refund-panel"].hidden, false);
+  rows = [{...pending, status: "rejected"}];
+  await h.poll();
+  assert.match(h.elements["refund-notice"].textContent, /未通过/);
+  rows = [{...pending, approval_id: "a2", order_id: "SO20260810001"}];
+  await h.elements["refund-refresh"].listeners.click();
+  assert.equal(h.elements["refund-notice"].textContent, "");
+  h.page.hidden = true;
+  await h.page.visibilitychange();
+  assert.equal(h.timers.size, 0);
+  h.page.hidden = false;
+  await h.page.visibilitychange();
+  assert.equal(h.timers.size, 1);
+}
+
 async function testLateApprovalResponseDoesNotReopenPolling() {
   const stale = deferred();
   let response = stale.promise;
@@ -344,6 +380,7 @@ async function testLateApprovalResponseDoesNotReopenPolling() {
   stale.resolve([pending]);
   await tick();
   assert.match(h.elements["refund-summary"].textContent, /已超时/);
+  assert.equal(h.elements["refund-notice"].textContent, "");
   assert.equal(h.timers.size, 0);
 }
 
@@ -353,7 +390,8 @@ async function testLateApprovalResponseDoesNotReopenPolling() {
     testLatestHistoryWins, testEveryApiRequestCarriesBearerIdentity, testBrowserCredentialsAreUsedWithoutStoredToken,
     testTemporaryHistoryFailureKeepsSession, testMissingHistoryCreatesReplacement, testHandoffRestoresAndReceivesFinalReply,
     testApprovalRecoveredAndNotifiedOnce, testApprovalAfterChatAndTerminalStates,
-    testApprovalFailureAndAuthLoss, testLateApprovalResponseDoesNotReopenPolling];
+    testApprovalFailureAndAuthLoss, testLateApprovalResponseDoesNotReopenPolling,
+    testImmediateDecisionAfterEmptyListNotifiesOnce, testApprovalProgressIndependentOfChatHistory];
   let failed = 0;
   for (const test of tests) {
     try {
