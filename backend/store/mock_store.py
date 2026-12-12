@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""演示业务仓库。订单与工单使用 SQLite，其他数据沿用 JSON。"""
+"""演示业务仓库。订单、购物车与工单使用 SQLite，其他数据沿用 JSON。"""
 import asyncio
 import json
 import os
@@ -118,36 +118,55 @@ class OrderStore:
             if str(order.get("phone_tail", "")) == phone_tail
         ]
 
+    async def checkout_receipt(self, operation_id: str, user_id: str):
+        def read():
+            with business_db.transaction(_DATA_DIR) as db:
+                receipt = business_db.get(db, "checkouts", operation_id)
+                if receipt and receipt["user_id"] == user_id:
+                    return receipt
+
+        return await asyncio.to_thread(read)
+
     async def create(
-        self,
-        *,
-        user_id: str,
-        phone_tail: str,
-        items: list[dict],
-        amount: float,
-        address: str,
+        self, *, user_id: str, phone_tail: str, items: list[dict], amount: float,
+        address: str, operation_id: str, cart_revision: str | None,
+        coupon=None, request_key: str = "",
     ) -> dict:
-        """创建一笔新订单（默认待付款，无物流）。返回订单字典。"""
-        order = {
-            "user_id": user_id,
-            "phone_tail": phone_tail,
-            "items": items,
-            "amount": round(amount, 2),
-            "status": "待付款",
-            "created_at": now_cn(),
-            "address": address,
-            "logistics": None,
-        }
+        """一个操作只创建一笔订单。指定商品下单不消费购物车。"""
+        if not operation_id:
+            raise ValueError("缺少下单操作编号")
+        details = dict(user_id=user_id, phone_tail=phone_tail, items=items,
+                       amount=round(amount, 2), address=address)
+        intent = dict(details=details, revision=cart_revision, coupon=coupon, request_key=request_key)
+
         def create_order():
-            prefix = "SO" + datetime.now(_TZ_CN).strftime("%Y%m%d")
             with business_db.transaction(_DATA_DIR, (self._filename, "order_id")) as db:
+                previous = business_db.get(db, "checkouts", operation_id)
+                if previous:
+                    if previous["intent"] != intent:
+                        raise IdempotencyConflict("下单内容与原操作不一致，请重新确认")
+                    return previous["order"]
+
+                if cart_revision is not None:
+                    cart = cart_store.load(db, user_id)
+                    expected = [{"sku": item["sku"], "qty": item["qty"]} for item in items]
+                    if not expected or cart["revision"] != cart_revision or cart["items"] != expected:
+                        raise IdempotencyConflict("购物车已变化，请重新核对后下单")
+
+                prefix = "SO" + datetime.now(_TZ_CN).strftime("%Y%m%d")
                 rows = db.execute("SELECT id FROM records WHERE collection=? AND id LIKE ?",
                                   (self._filename, prefix + "%"))
                 suffixes = (key[len(prefix):] for (key,) in rows)
                 seq = 1 + max((int(s) for s in suffixes if s.isdigit()), default=0)
-                order["order_id"] = f"{prefix}{seq:03d}"
+                order = dict(details, order_id=f"{prefix}{seq:03d}", status="待付款",
+                             created_at=now_cn(), logistics=None)
                 business_db.insert(db, self._filename, order["order_id"], order)
-            return order
+                if cart_revision is not None:
+                    cart_store.save(db, user_id, [])
+                business_db.insert(db, "checkouts", operation_id,
+                                   dict(user_id=user_id, intent=intent, order=order))
+                return order
+
         return await asyncio.to_thread(create_order)
 
     async def update(self, order_id: str, *, expected=None, **fields: Any) -> dict | None:
@@ -224,68 +243,75 @@ class ProductStore:
 
 
 class CartStore:
-    """购物车访问（cart.json，按用户 ID 维度的购物车中商品与数量）。"""
+    """首次按归属导入 JSON，此后所有读写与下单共享 SQLite。"""
 
     def __init__(self, filename: str = "cart.json") -> None:
         self._filename = filename
 
-    async def _data(self) -> dict:
-        data = await _read_json(self._filename) or {}
-        # 旧购物车以四位尾号为键，仅迁移能唯一确定归属的数据。
-        legacy_keys = [k for k in data if len(k) == 4 and k.isdigit()]
-        if legacy_keys:
-            users = await user_store.all()
-            for tail in legacy_keys:
-                owners = [u["user_id"] for u in users if u.get("phone_tail") == tail]
-                if len(owners) == 1:
-                    data.setdefault(owners[0], data.pop(tail))
-        return data
+    def load(self, db, user_id):
+        name = self._filename
+        if not db.execute("SELECT 1 FROM imported WHERE collection=?", (name,)).fetchone():
+            data = json.loads((_DATA_DIR / name).read_text(encoding="utf-8-sig")) or {}
+            users = json.loads((_DATA_DIR / user_store._filename).read_text(encoding="utf-8-sig"))
+            for tail in list(data):
+                if len(tail) == 4 and tail.isdigit():
+                    rows = data.pop(tail)
+                    owners = [u["user_id"] for u in users if u.get("phone_tail") == tail]
+                    if len(owners) == 1:
+                        data.setdefault(owners[0], rows)
+            for owner, rows in data.items():
+                for row in rows:
+                    row["sku"] = row["sku"].strip().upper()
+                business_db.insert(db, name, owner, dict(items=rows, revision=uuid.uuid4().hex))
+            db.execute("INSERT INTO imported VALUES (?)", (name,))
+        cart = business_db.get(db, name, user_id)
+        if cart is None:
+            cart = dict(items=[], revision=uuid.uuid4().hex)
+            business_db.insert(db, name, user_id, cart)
+        return cart
+
+    def save(self, db, user_id, rows):
+        business_db.save(db, self._filename, user_id, dict(items=rows, revision=uuid.uuid4().hex))
+
+    async def snapshot(self, user_id: str) -> dict:
+        def read():
+            with business_db.transaction(_DATA_DIR) as db:
+                return self.load(db, user_id)
+        return await asyncio.to_thread(read)
 
     async def get(self, user_id: str) -> list[dict]:
-        return (await self._data()).get(user_id, [])
+        return (await self.snapshot(user_id))["items"]
+
+    async def _change(self, user_id, sku, qty, *, increment=False):
+        def write():
+            with business_db.transaction(_DATA_DIR) as db:
+                rows = self.load(db, user_id)["items"]
+                if sku is None:
+                    rows.clear()
+                else:
+                    found = next((row for row in rows if row["sku"].upper() == sku), None)
+                    if increment and not found:
+                        rows.append({"sku": sku, "qty": qty})
+                    elif found and qty <= 0:
+                        rows.remove(found)
+                    elif found:
+                        found["qty"] = found["qty"] + qty if increment else qty
+                self.save(db, user_id, rows)
+                return rows
+        return await asyncio.to_thread(write)
 
     async def add(self, user_id: str, sku: str, qty: int = 1) -> list[dict]:
-        sku = sku.strip().upper()
-        qty = max(1, int(qty))
-        async with _lock_for(self._filename):
-            data = await self._data()
-            rows = data.setdefault(user_id, [])
-            found = None
-            for row in rows:
-                if str(row.get("sku", "")).upper() == sku:
-                    found = row
-                    break
-            if found:
-                found["qty"] += qty
-            else:
-                rows.append({"sku": sku, "qty": qty})
-            await _write_json(self._filename, data)
-        return rows
+        return await self._change(user_id, sku.strip().upper(), max(1, int(qty)), increment=True)
 
     async def update(self, user_id: str, sku: str, qty: int) -> list[dict]:
-        sku = sku.strip().upper()
-        qty = int(qty)
-        async with _lock_for(self._filename):
-            data = await self._data()
-            rows = data.setdefault(user_id, [])
-            if qty <= 0:
-                rows = [row for row in rows if str(row.get("sku", "")).upper() != sku]
-            else:
-                for row in rows:
-                    if str(row.get("sku", "")).upper() == sku:
-                        row["qty"] = qty
-            data[user_id] = rows
-            await _write_json(self._filename, data)
-        return rows
+        return await self._change(user_id, sku.strip().upper(), int(qty))
 
     async def remove(self, user_id: str, sku: str) -> list[dict]:
         return await self.update(user_id, sku, 0)
 
     async def clear(self, user_id: str) -> None:
-        async with _lock_for(self._filename):
-            data = await self._data()
-            data.pop(user_id, None)
-            await _write_json(self._filename, data)
+        await self._change(user_id, None, 0)
+
 
 class UserStore:
     """用户数据访问。"""

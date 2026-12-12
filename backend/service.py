@@ -28,6 +28,7 @@ from .session_manager import SessionRuntime
 from .store import handoff
 from .tools import TOOL_NAMES
 from .tools.refunds import is_refund_confirmation, is_refund_request, replay_refund
+from .tools.shop import replay_checkout
 from .tools.support import HANDOFF_TICKET_KEY
 from .tracing import TraceRecorder
 
@@ -94,15 +95,18 @@ class ChatStreamer:
 
         try:
             user_message = UserMsg(name="用户", content=[TextBlock(text=message)])
-            if is_refund_confirmation(message) or is_refund_request(message):
+            receipt = None
+            if hasattr(agent, "state"):
+                receipt = await replay_checkout(agent.state, message)
+            if receipt is None and (is_refund_confirmation(message) or is_refund_request(message)):
                 receipt = await replay_refund(agent.state, user_message)
-                if receipt is not None:
-                    agent.state.context.extend([user_message, Msg(
-                        name=self._settings.agent_name, role="assistant", content=[TextBlock(text=receipt)],
-                    )])
-                    yield _sse({"event": "delta", "data": {"text": receipt}})
-                    yield _sse({"event": "done", "data": {"finished_reason": "completed"}})
-                    return
+            if receipt is not None:
+                agent.state.context.extend([user_message, Msg(
+                    name=self._settings.agent_name, role="assistant", content=[TextBlock(text=receipt)],
+                )])
+                yield _sse({"event": "delta", "data": {"text": receipt}})
+                yield _sse({"event": "done", "data": {"finished_reason": "completed"}})
+                return
             async with aclosing(agent.reply_stream(user_message)) as events:
                 async for evt in events:
                     self._trace(self._instrument, evt)
