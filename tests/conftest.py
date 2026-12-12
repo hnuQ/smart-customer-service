@@ -15,6 +15,7 @@ def isolated_demo(tmp_path, monkeypatch):
     monkeypatch.setattr(mock_store, "_DATA_DIR", directory)
     monkeypatch.setenv("MODEL_PROVIDER", "mock")
     monkeypatch.setenv("DEMO_AUTH_ENABLED", "true")
+    monkeypatch.setenv("REFUND_APPROVAL_ENABLED", "false")
     get_settings.cache_clear()
     yield
     get_settings.cache_clear()

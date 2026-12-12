@@ -655,7 +655,7 @@ class OfflineChatModel(ChatModelBase):
 
     def _compose_done(self, tool: str, data: dict) -> str:
         msg = data.get("message", "")
-        if tool == "apply_refund" and data.get("success"):
+        if tool == "apply_refund" and data.get("ticket_id"):
             return f"{msg}\n\n已提交的申请单号是 **{data.get('ticket_id','')}**，可随时问我处理进度 😊"
         return msg + ("\n还有其他问题需要帮忙吗？" if not data.get("success", False) else "")
 

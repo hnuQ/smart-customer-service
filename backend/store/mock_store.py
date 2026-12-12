@@ -14,6 +14,8 @@ from . import business_db
 
 _DATA_DIR = Path(__file__).resolve().parent.parent / "data"
 _TZ_CN = timezone(timedelta(hours=8))
+_REFUND_APPROVALS = "refund_approvals"
+_REFUND_APPROVAL_WINDOW = timedelta(hours=24)
 
 # 文件级互斥锁（进程内）
 _locks: dict[str, asyncio.Lock] = {}
@@ -21,6 +23,28 @@ _locks: dict[str, asyncio.Lock] = {}
 
 class IdempotencyConflict(ValueError):
     """同一操作 ID 的请求内容与首次记录不一致。"""
+
+
+def _approval_now():
+    return datetime.now(timezone.utc)
+
+
+def _expire_refund_approval(db, approval, now):
+    if approval["status"] == "pending" and datetime.fromisoformat(approval["expires_at"]) <= now:
+        approval.update(status="expired", decided_at=now.isoformat())
+        business_db.save(db, _REFUND_APPROVALS, approval["approval_id"], approval)
+    return approval
+
+
+def _check_refund_order(order, snapshot):
+    if not order or order.get("user_id") != snapshot["user_id"]:
+        raise LookupError("未查询到该订单")
+    if order["amount"] != snapshot["amount"]:
+        raise IdempotencyConflict("退款金额已变化，请重新确认")
+    if order["status"] != snapshot["order_status"]:
+        raise ValueError("订单状态已变化，请重新确认")
+    if order["status"] not in {"待发货", "已发货", "已签收"}:
+        raise ValueError("订单当前状态不支持退款")
 
 
 def _replace_json_atomically(path: Path, payload: str) -> None:
@@ -382,8 +406,9 @@ class TicketStore:
         title: str,
         detail: str,
         order_id: str,
+        approval_required: bool = False,
     ) -> dict:
-        """操作回执、工单和订单状态共同提交；每次重试读取首次结果。"""
+        """消费确认并登记审批，或原子提交工单、订单状态与回执。"""
         def submit():
             orders = order_store._filename
             with business_db.transaction(_DATA_DIR, (orders, "order_id"),
@@ -392,6 +417,12 @@ class TicketStore:
                 order = business_db.get(db, orders, key)
                 if not order or order.get("user_id") != user_id:
                     raise LookupError("未查询到该订单")
+                approval = business_db.get(db, _REFUND_APPROVALS, operation_id)
+                if approval:
+                    scope = (approval["user_id"], approval["order_id"], approval["session_id"], approval["amount"])
+                    if scope != (user_id, key, session_id, amount):
+                        raise IdempotencyConflict("退款审批与当前会话、订单或金额不匹配")
+                    return _expire_refund_approval(db, approval, _approval_now())
                 receipt = business_db.get(db, "refund_operations", operation_id)
                 if receipt:
                     if receipt["session_id"] != session_id:
@@ -405,35 +436,105 @@ class TicketStore:
                     raise ValueError("退款确认与当前会话或订单不匹配")
                 if datetime.fromisoformat(confirmation["expires_at"]) <= datetime.now():
                     raise ValueError("退款确认已过期")
-                if confirmation["amount"] != amount or order["amount"] != amount:
+                if confirmation["amount"] != amount:
                     raise IdempotencyConflict("退款金额已变化，请重新确认")
-                if order["status"] != confirmation["order_status"]:
-                    raise ValueError("订单状态已变化，请重新确认")
-                if order["status"] not in {"待发货", "已发货", "已签收"}:
-                    raise ValueError("订单当前状态不支持退款")
-                ticket = {
-                    "ticket_id": "TK" + uuid.uuid4().hex[:10].upper(), "title": title,
-                    "detail": detail, "category": "refund", "contact": "", "order_id": key,
-                    "priority": "high", "user_id": user_id, "group": "after_sales_a",
-                    "refund_operation_id": operation_id, "amount": amount,
-                    "status": "待处理", "created_at": now_cn(),
-                }
-                business_db.insert(db, self._filename, ticket["ticket_id"], ticket)
-                order["status"] = "退款中"
-                business_db.save(db, orders, key, order)
+                _check_refund_order(order, confirmation)
                 db.execute("DELETE FROM records WHERE collection=? AND id=?",
                            ("refund_confirmations", operation_id))
-                business_db.insert(db, "refund_operations", operation_id,
-                                   {"session_id": session_id, "ticket": ticket})
-                return ticket
+                if approval_required:
+                    now = _approval_now()
+                    approval = {
+                        "approval_id": operation_id, "session_id": session_id, "user_id": user_id,
+                        "order_id": key, "amount": amount, "order_status": order["status"],
+                        "title": title, "detail": detail, "status": "pending", "created_at": now.isoformat(),
+                        "expires_at": (now + _REFUND_APPROVAL_WINDOW).isoformat(),
+                    }
+                    business_db.insert(db, _REFUND_APPROVALS, operation_id, approval)
+                    return approval
+                return self._commit_refund(db, orders, order, operation_id, session_id, title, detail)
 
         return await asyncio.to_thread(submit)
 
-    async def refund_receipt(
+    def _commit_refund(self, db, orders, order, operation_id, session_id, title, detail):
+        ticket = {
+            "ticket_id": "TK" + uuid.uuid4().hex[:10].upper(), "title": title,
+            "detail": detail, "category": "refund", "contact": "", "order_id": order["order_id"],
+            "priority": "high", "user_id": order["user_id"], "group": "after_sales_a",
+            "refund_operation_id": operation_id, "amount": order["amount"],
+            "status": "待处理", "created_at": now_cn(),
+        }
+        business_db.insert(db, self._filename, ticket["ticket_id"], ticket)
+        order["status"] = "退款中"
+        business_db.save(db, orders, order["order_id"], order)
+        business_db.insert(db, "refund_operations", operation_id, {"session_id": session_id, "ticket": ticket})
+        return ticket
+
+    async def list_refund_approvals(self) -> list[dict]:
+        def read():
+            with business_db.transaction(_DATA_DIR) as db:
+                now = _approval_now()
+                rows = db.execute("SELECT data FROM records WHERE collection=? ORDER BY rowid DESC",
+                                  (_REFUND_APPROVALS,)).fetchall()
+                return [_expire_refund_approval(db, json.loads(row[0]), now) for row in rows]
+
+        return await asyncio.to_thread(read)
+
+    async def refund_approval(self, approval_id: str, user_id: str) -> dict | None:
+        def read():
+            with business_db.transaction(_DATA_DIR) as db:
+                approval = business_db.get(db, _REFUND_APPROVALS, approval_id)
+                if approval and approval["user_id"] == user_id:
+                    return _expire_refund_approval(db, approval, _approval_now())
+
+        return await asyncio.to_thread(read)
+
+    async def decide_refund_approval(self, approval_id: str, action: str, actor_id: str) -> dict:
+        if action not in ("approve", "reject"):
+            raise ValueError("无效的退款审批动作")
+
+        def decide():
+            orders = order_store._filename
+            with business_db.transaction(_DATA_DIR, (orders, "order_id"), (self._filename, "ticket_id")) as db:
+                approval = business_db.get(db, _REFUND_APPROVALS, approval_id)
+                if approval is None:
+                    raise LookupError("退款审批不存在")
+                now = _approval_now()
+                _expire_refund_approval(db, approval, now)
+                if approval["status"] == "expired" or approval.get("decision") == action:
+                    return approval
+                if approval["status"] != "pending":
+                    raise IdempotencyConflict("退款审批已经处理")
+
+                approval.update(decision=action, decided_at=now.isoformat(), decided_by=actor_id)
+                if action == "reject":
+                    approval["status"] = "rejected"
+                else:
+                    order = business_db.get(db, orders, approval["order_id"])
+                    try:
+                        _check_refund_order(order, approval)
+                    except (ValueError, LookupError) as exc:
+                        approval.update(status="invalidated", failure=str(exc))
+                    else:
+                        ticket = self._commit_refund(
+                            db, orders, order, approval_id, approval["session_id"], approval["title"], approval["detail"],
+                        )
+                        approval.update(status="approved", ticket_id=ticket["ticket_id"])
+                business_db.save(db, _REFUND_APPROVALS, approval_id, approval)
+                return approval
+
+        return await asyncio.to_thread(decide)
+
+    async def refund_outcome(
         self, *, operation_id: str, session_id: str, user_id: str, order_id: str,
     ) -> dict | None:
         def read():
             with business_db.transaction(_DATA_DIR) as db:
+                approval = business_db.get(db, _REFUND_APPROVALS, operation_id)
+                if approval:
+                    scope = (approval["session_id"], approval["user_id"], approval["order_id"])
+                    if scope == (session_id, user_id, order_id):
+                        return _expire_refund_approval(db, approval, _approval_now())
+                    return None
                 receipt = business_db.get(db, "refund_operations", operation_id)
                 if receipt and receipt["session_id"] == session_id:
                     ticket = receipt["ticket"]

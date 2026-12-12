@@ -85,6 +85,51 @@ async function refreshTickets() {
   allTickets = data.tickets || [];
   assignableTicketGroups = data.assignable_groups || [];
   renderTickets();
+  renderRefundApprovals(data.refund_approvals);
+}
+
+const refundApprovalStatus = {
+  pending: "待审批", approved: "已批准", rejected: "已拒绝", expired: "已超时", invalidated: "订单已变化",
+};
+
+function renderRefundApprovals(approvals) {
+  $("#refundApprovals").hidden = !approvals;
+  const body = $("#refundApprovalBody");
+  body.innerHTML = (approvals || []).map((approval) => {
+    const result = [approval.ticket_id, approval.failure, approval.decided_by,
+      approval.decided_at && formatApprovalTime(approval.decided_at)].filter(Boolean).join(" · ");
+    const id = esc(approval.approval_id);
+    const actions = approval.status === "pending"
+      ? '<button class="btn sm primary" data-action="approve" data-id="' + id + '">批准并生成工单</button> ' +
+        '<button class="btn sm" data-action="reject" data-id="' + id + '">拒绝</button>'
+      : "";
+    return "<tr><td>" + esc(approval.order_id) + "</td><td>" + esc(approval.detail) + "</td><td>" +
+      esc(approval.amount) + "</td><td>" + esc(refundApprovalStatus[approval.status]) + "</td><td>" +
+      esc(formatApprovalTime(approval.expires_at)) + "</td><td>" + esc(result) + "</td><td>" + actions + "</td></tr>";
+  }).join("");
+  if (approvals && !approvals.length) body.innerHTML = '<tr><td colspan="7">暂无退款审批</td></tr>';
+  for (const button of $$("#refundApprovalBody button")) {
+    button.addEventListener("click", async () => {
+      button.disabled = true;
+      try {
+        const id = encodeURIComponent(button.dataset.id);
+        const data = await api("/api/admin/refund-approvals/" + id, {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ action: button.dataset.action }),
+        });
+        toast(refundApprovalStatus[data.approval.status]);
+        await refreshTickets();
+      } catch (error) {
+        toast(error.message);
+      } finally {
+        button.disabled = false;
+      }
+    });
+  }
+}
+
+function formatApprovalTime(value) {
+  return new Date(value).toLocaleString("zh-CN", { hour12: false });
 }
 
 function renderTickets() {

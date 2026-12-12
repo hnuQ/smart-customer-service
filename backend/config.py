@@ -46,6 +46,7 @@ class Settings:
     staff_id: str = "staff_local"
     staff_groups: tuple[str, ...] = ("after_sales_a",)
     allowed_origins: tuple[str, ...] = ()
+    refund_approval_enabled: bool = False
 
     # ---- 服务降级配置 ----
     degradation_enabled: bool = True
@@ -110,6 +111,7 @@ def get_settings() -> Settings:
             for origin in os.getenv("ALLOWED_ORIGINS", "").split(",")
             if origin.strip()
         ),
+        refund_approval_enabled=_parse_bool(os.getenv("REFUND_APPROVAL_ENABLED", "false")),
         degradation_enabled=_parse_bool(os.getenv("DEGRADATION_ENABLED", "true")),
         fallback_provider=os.getenv("FALLBACK_PROVIDER", "mock").strip().lower(),
         fallback_model=os.getenv("FALLBACK_MODEL", "offline-mock"),
