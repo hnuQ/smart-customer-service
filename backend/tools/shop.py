@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """售前购买工具：商品浏览 / 购物车 / 下单 / 支付。"""
+from ..auth import confirm_write, identity_from_state
 from ..store.mock_store import cart_store, order_store, product_store, user_store
 
 
@@ -47,14 +48,21 @@ async def query_product(sku: str) -> dict:
     return {"found": True, "product": p}
 
 
-async def view_cart(phone_tail: str) -> dict:
+def _check_phone(phone_tail: str, identity) -> bool:
+    return phone_tail.strip()[-4:] == identity.phone_tail
+
+
+async def view_cart(phone_tail: str, **injected) -> dict:
     """查看用户购物车：汇总商品、数量与总金额。购物车按收货手机号后四位定位，需先取得该信息。
 
     Args:
         phone_tail: 收货手机号后四位，例如 "3721"。
     """
-    phone_tail = phone_tail.strip()[-4:]
-    rows = await cart_store.get(phone_tail)
+    identity = identity_from_state(injected["_agent_state"])
+    if not _check_phone(phone_tail, identity):
+        return {"found": False, "message": "手机号后四位与当前登录账号不一致"}
+    phone_tail = identity.phone_tail
+    rows = await cart_store.get(identity.user_id)
     if not rows:
         return {"found": True, "empty": True, "message": "购物车还是空的呢，需要我先帮您挑几件商品吗？"}
     detail = []
@@ -80,7 +88,7 @@ async def view_cart(phone_tail: str) -> dict:
     }
 
 
-async def add_to_cart(phone_tail: str, sku: str, qty: int = 1) -> dict:
+async def add_to_cart(phone_tail: str, sku: str, qty: int = 1, **injected) -> dict:
     """把商品加入购物车（写操作）。用户确认要购买某商品时使用，需商品货号与手机号后四位。
 
     Args:
@@ -88,13 +96,17 @@ async def add_to_cart(phone_tail: str, sku: str, qty: int = 1) -> dict:
         sku: 商品货号，例如 "P1001"。
         qty: 购买数量，默认 1。
     """
+    identity = identity_from_state(injected["_agent_state"])
+    if not _check_phone(phone_tail, identity):
+        return {"success": False, "message": "手机号后四位与当前登录账号不一致"}
+    phone_tail = identity.phone_tail
     p = await product_store.find_by_sku(sku)
     if not p:
         return {"found": False, "message": f"未找到货号 {sku.strip().upper()} 的商品"}
     qty = max(1, int(qty))
     if p.get("stock", 0) < qty:
         return {"success": False, "message": f"「{p['name']}」库存仅剩 {p['stock']} 件，请减少数量"}
-    await cart_store.add(phone_tail, sku, qty)
+    await cart_store.add(identity.user_id, sku, qty)
     return {
         "success": True,
         "sku": p["sku"],
@@ -105,7 +117,7 @@ async def add_to_cart(phone_tail: str, sku: str, qty: int = 1) -> dict:
     }
 
 
-async def update_cart_item(phone_tail: str, sku: str, qty: int) -> dict:
+async def update_cart_item(phone_tail: str, sku: str, qty: int, **injected) -> dict:
     """修改购物车内某商品的数量；数量设为 0 则移除该商品（写操作）。
 
     Args:
@@ -113,8 +125,12 @@ async def update_cart_item(phone_tail: str, sku: str, qty: int) -> dict:
         sku: 商品货号。
         qty: 新数量，0 表示移除。
     """
-    await cart_store.update(phone_tail, sku, qty)
-    cart = await view_cart(phone_tail)
+    identity = identity_from_state(injected["_agent_state"])
+    if not _check_phone(phone_tail, identity):
+        return {"success": False, "message": "手机号后四位与当前登录账号不一致"}
+    phone_tail = identity.phone_tail
+    await cart_store.update(identity.user_id, sku, qty)
+    cart = await view_cart(phone_tail, _agent_state=injected["_agent_state"])
     return {"success": True, "cart": cart}
 
 
@@ -123,6 +139,7 @@ async def place_order(
     address: str,
     items: list[dict] | None = None,
     use_coupon: bool = False,
+    **injected,
 ) -> dict:
     """提交订单（写操作）。把购物车（或指定商品）转为待付款订单并返回订单号。下单前应确认收货地址与商品明细、金额。
 
@@ -132,8 +149,11 @@ async def place_order(
         items: 若为空则使用当前购物车；也可传入 [{\"sku\": \"P1001\", \"qty\": 1}] 直接指定商品。
         use_coupon: 是否使用用户可用优惠券，默认 False。
     """
-    phone_tail = phone_tail.strip()[-4:]
-    sku_rows = items if items else await cart_store.get(phone_tail)
+    identity = identity_from_state(injected["_agent_state"])
+    if not _check_phone(phone_tail, identity):
+        return {"success": False, "message": "手机号后四位与当前登录账号不一致"}
+    phone_tail = identity.phone_tail
+    sku_rows = items if items else await cart_store.get(identity.user_id)
     if not sku_rows:
         return {"success": False, "message": "购物车是空的，请先加入商品再下单"}
 
@@ -151,9 +171,8 @@ async def place_order(
     amount = round(amount, 2)
 
     coupon = None
-    # 查找该用户的首张可用优惠券（标题匹配 "满X减Y"）
-    orders = await order_store.find_by_phone_tail(phone_tail)
-    user = await user_store.find_by_id(orders[0]["user_id"]) if orders else None
+    # 优惠券按可信用户ID查询，避免手机尾号碰撞导致串用其他用户权益。
+    user = await user_store.find_by_id(identity.user_id)
     if use_coupon and user:
         for c in user.get("coupons", []):
             parsed = _parse_coupon(c.get("title", ""))
@@ -162,16 +181,19 @@ async def place_order(
                 coupon = {"title": c["title"], "discount": parsed["discount"]}
                 break
 
-    user_id = user["user_id"] if user else ("U" + phone_tail)
+    summary = "、".join(f"{line['name']}×{line['qty']}" for line in detail)
+    confirmation = confirm_write(injected["_agent_state"], f"下单 {summary} 合计{amount}元 地址 {address}")
+    if confirmation:
+        return confirmation
     order = await order_store.create(
-        user_id=user_id,
+        user_id=identity.user_id,
         phone_tail=phone_tail,
         items=detail,
         amount=amount,
         address=address,
     )
     # 下单成功后清空该用户购物车，避免残留商品导致下次结算金额翻倍
-    await cart_store.clear(phone_tail)
+    await cart_store.clear(identity.user_id)
     return {
         "success": True,
         "order_id": order["order_id"],
@@ -196,22 +218,27 @@ def _parse_coupon(title: str) -> dict | None:
     return {"threshold": float(m.group(1)), "discount": float(m.group(2))}
 
 
-async def pay_order(order_id: str, method: str = "模拟支付") -> dict:
+async def pay_order(order_id: str, method: str = "模拟支付", **injected) -> dict:
     """完成待付款订单的支付（写操作），将订单状态从待付款更新为待发货。
 
     Args:
         order_id: 订单号，例如 "SO20260810001"。
         method: 支付方式，默认模拟支付。
     """
+    identity = identity_from_state(injected["_agent_state"])
     order = await order_store.find_by_id(order_id)
-    if not order:
+    if not order or order.get("user_id") != identity.user_id:
         return {"found": False, "message": f"未查询到订单 {order_id.strip().upper()}"}
     if order.get("status") != "待付款":
         return {
             "success": False,
             "message": f"订单当前状态为「{order.get('status')}」，无需或无法支付",
         }
-    await order_store.update(order_id, status="待发货")
+    confirmation = confirm_write(injected["_agent_state"], f"支付 {order['order_id']} {order['amount']}元 {method}")
+    if confirmation:
+        return confirmation
+    if not await order_store.update(order_id, expected={"user_id": identity.user_id, "status": "待付款"}, status="待发货"):
+        return {"success": False, "message": "订单状态已变化，请重新查询"}
     return {
         "success": True,
         "order_id": order["order_id"],

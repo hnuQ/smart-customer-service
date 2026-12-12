@@ -2,21 +2,22 @@
 """用户档案、工单与转人工工具。"""
 from agentscope.state import AgentState
 
+from ..auth import identity_from_state
 from ..store.mock_store import order_store, ticket_store, user_store
 
 HANDOFF_TICKET_KEY = "handoff_ticket_id"
 
 
-async def query_user_profile(phone_tail: str) -> dict:
+async def query_user_profile(phone_tail: str, **injected) -> dict:
     """按手机号后四位查询用户档案（昵称、会员等级、积分、优惠券），用于个性化服务与会员问题解答。
 
     Args:
         phone_tail: 手机号后四位数字。
     """
-    orders = await order_store.find_by_phone_tail(phone_tail)
-    if not orders:
-        return {"found": False, "message": f"未找到手机号后四位为 {phone_tail} 的用户"}
-    user = await user_store.find_by_id(orders[0]["user_id"])
+    identity = identity_from_state(injected["_agent_state"])
+    if phone_tail.strip()[-4:] != identity.phone_tail:
+        return {"found": False, "message": "手机号后四位与当前登录账号不一致"}
+    user = await user_store.find_by_id(identity.user_id)
     if not user:
         return {"found": False, "message": "用户档案不存在"}
     return {
@@ -33,6 +34,7 @@ async def create_ticket(
     detail: str,
     category: str = "other",
     contact: str = "",
+    **injected,
 ) -> dict:
     """创建售后 / 投诉 / 建议工单，由专人在工作时段跟进处理。遇到无法在线解决的问题（如丢件赔付、商品质量纠纷、信息变更）时使用。
 
@@ -51,11 +53,14 @@ async def create_ticket(
         "logistics": "物流异常",
         "other": "其他",
     }[category]
+    identity = identity_from_state(injected["_agent_state"])
     ticket = await ticket_store.create(
         title=title,
         detail=detail,
         category=category,
         contact=contact,
+        user_id=identity.user_id,
+        group="after_sales_a",
     )
     return {
         "success": True,
@@ -76,11 +81,14 @@ async def transfer_to_human(reason: str, **injected: AgentState) -> dict:
         reason: 转人工的原因简述。
     """
     state = injected["_agent_state"]
+    identity = identity_from_state(state)
     ticket = await ticket_store.create(
         title="转人工客服请求",
         detail=f"转人工原因：{reason}",
         category="other",
         priority="high",
+        user_id=identity.user_id,
+        group="after_sales_a",
     )
     state.middle_context[HANDOFF_TICKET_KEY] = ticket["ticket_id"]
     return {

@@ -1,22 +1,39 @@
 # -*- coding: utf-8 -*-
-"""JSON 文件数据仓库。
-
-以"读-改-写 + 文件锁"的方式模拟电商后台（订单 / 用户 / FAQ / 工单）。
-接口设计与真实订单中台保持一致，接入真实系统时仅替换本模块实现即可。
-"""
+"""演示业务仓库。订单与工单使用 SQLite，其他数据沿用 JSON。"""
 import asyncio
 import json
-import re
+import os
+import tempfile
 import uuid
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from typing import Any
+
+from . import business_db
 
 _DATA_DIR = Path(__file__).resolve().parent.parent / "data"
 _TZ_CN = timezone(timedelta(hours=8))
 
 # 文件级互斥锁（进程内）
 _locks: dict[str, asyncio.Lock] = {}
+
+
+class IdempotencyConflict(ValueError):
+    """同一操作 ID 的请求内容与首次记录不一致。"""
+
+
+def _replace_json_atomically(path: Path, payload: str) -> None:
+    """同目录临时文件 + 原子替换，避免半份 JSON 落盘。"""
+    fd, temp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp_name, path)
+    finally:
+        if os.path.exists(temp_name):
+            os.unlink(temp_name)
 
 
 def _lock_for(name: str) -> asyncio.Lock:
@@ -39,7 +56,7 @@ async def _read_json(name: str) -> Any:
 async def _write_json(name: str, data: Any) -> None:
     path = _DATA_DIR / name
     payload = json.dumps(data, ensure_ascii=False, indent=2)
-    await asyncio.to_thread(path.write_text, payload, "utf-8")
+    await asyncio.to_thread(_replace_json_atomically, path, payload)
 
 
 class OrderStore:
@@ -49,7 +66,7 @@ class OrderStore:
         self._filename = filename
 
     async def all(self) -> list[dict]:
-        return await _read_json(self._filename)
+        return await asyncio.to_thread(business_db.all_records, _DATA_DIR, self._filename, "order_id")
 
     async def find_by_id(self, order_id: str) -> dict | None:
         order_id = order_id.strip().upper()
@@ -83,39 +100,31 @@ class OrderStore:
         address: str,
     ) -> dict:
         """创建一笔新订单（默认待付款，无物流）。返回订单字典。"""
-        async with _lock_for(self._filename):
-            orders = await _read_json(self._filename)
-            nums = []
-            for o in orders:
-                m = re.search(r"(\d+)\s*$", str(o.get("order_id", "")))
-                if m:
-                    nums.append(int(m.group(1)))
-            seq = 1 + max(nums, default=0)
-            order = {
-                "order_id": "SO" + datetime.now(_TZ_CN).strftime("%Y%m%d") + f"{seq:03d}",
-                "user_id": user_id,
-                "phone_tail": phone_tail,
-                "items": items,
-                "amount": round(amount, 2),
-                "status": "待付款",
-                "created_at": now_cn(),
-                "address": address,
-                "logistics": None,
-            }
-            orders.append(order)
-            await _write_json(self._filename, orders)
-        return order
+        order = {
+            "user_id": user_id,
+            "phone_tail": phone_tail,
+            "items": items,
+            "amount": round(amount, 2),
+            "status": "待付款",
+            "created_at": now_cn(),
+            "address": address,
+            "logistics": None,
+        }
+        def create_order():
+            prefix = "SO" + datetime.now(_TZ_CN).strftime("%Y%m%d")
+            with business_db.transaction(_DATA_DIR, (self._filename, "order_id")) as db:
+                rows = db.execute("SELECT id FROM records WHERE collection=? AND id LIKE ?",
+                                  (self._filename, prefix + "%"))
+                suffixes = (key[len(prefix):] for (key,) in rows)
+                seq = 1 + max((int(s) for s in suffixes if s.isdigit()), default=0)
+                order["order_id"] = f"{prefix}{seq:03d}"
+                business_db.insert(db, self._filename, order["order_id"], order)
+            return order
+        return await asyncio.to_thread(create_order)
 
-    async def update(self, order_id: str, **fields: Any) -> dict | None:
-        async with _lock_for(self._filename):
-            orders = await _read_json(self._filename)
-            for order in orders:
-                if str(order.get("order_id", "")).upper() == order_id.upper():
-                    order.update(fields)
-                    await _write_json(self._filename, orders)
-                    return order
-        return None
-
+    async def update(self, order_id: str, *, expected=None, **fields: Any) -> dict | None:
+        return await asyncio.to_thread(business_db.update, _DATA_DIR, self._filename,
+                                       "order_id", order_id.strip().upper(), fields, expected or {})
 
 
 class ProductStore:
@@ -187,26 +196,33 @@ class ProductStore:
 
 
 class CartStore:
-    """购物车访问（cart.json，按用户 phone_tail 维度的购物车中商品与数量）。"""
+    """购物车访问（cart.json，按用户 ID 维度的购物车中商品与数量）。"""
 
     def __init__(self, filename: str = "cart.json") -> None:
         self._filename = filename
 
     async def _data(self) -> dict:
         text = await asyncio.to_thread((_DATA_DIR / self._filename).read_text, encoding="utf-8-sig")
-        return json.loads(text) or {}
+        data = json.loads(text) or {}
+        # 旧购物车以四位尾号为键，仅迁移能唯一确定归属的数据。
+        legacy_keys = [k for k in data if len(k) == 4 and k.isdigit()]
+        if legacy_keys:
+            users = await user_store.all()
+            for tail in legacy_keys:
+                owners = [u["user_id"] for u in users if u.get("phone_tail") == tail]
+                if len(owners) == 1:
+                    data.setdefault(owners[0], data.pop(tail))
+        return data
 
-    async def get(self, phone_tail: str) -> list[dict]:
-        phone_tail = phone_tail.strip()[-4:]
-        return (await self._data()).get(phone_tail, [])
+    async def get(self, user_id: str) -> list[dict]:
+        return (await self._data()).get(user_id, [])
 
-    async def add(self, phone_tail: str, sku: str, qty: int = 1) -> list[dict]:
-        phone_tail = phone_tail.strip()[-4:]
+    async def add(self, user_id: str, sku: str, qty: int = 1) -> list[dict]:
         sku = sku.strip().upper()
         qty = max(1, int(qty))
         async with _lock_for(self._filename):
             data = await self._data()
-            rows = data.setdefault(phone_tail, [])
+            rows = data.setdefault(user_id, [])
             found = None
             for row in rows:
                 if str(row.get("sku", "")).upper() == sku:
@@ -219,31 +235,29 @@ class CartStore:
             await _write_json(self._filename, data)
         return rows
 
-    async def update(self, phone_tail: str, sku: str, qty: int) -> list[dict]:
-        phone_tail = phone_tail.strip()[-4:]
+    async def update(self, user_id: str, sku: str, qty: int) -> list[dict]:
         sku = sku.strip().upper()
         qty = int(qty)
         async with _lock_for(self._filename):
             data = await self._data()
-            rows = data.setdefault(phone_tail, [])
+            rows = data.setdefault(user_id, [])
             if qty <= 0:
                 rows = [row for row in rows if str(row.get("sku", "")).upper() != sku]
             else:
                 for row in rows:
                     if str(row.get("sku", "")).upper() == sku:
                         row["qty"] = qty
-            data[phone_tail] = rows
+            data[user_id] = rows
             await _write_json(self._filename, data)
         return rows
 
-    async def remove(self, phone_tail: str, sku: str) -> list[dict]:
-        return await self.update(phone_tail, sku, 0)
+    async def remove(self, user_id: str, sku: str) -> list[dict]:
+        return await self.update(user_id, sku, 0)
 
-    async def clear(self, phone_tail: str) -> None:
-        phone_tail = phone_tail.strip()[-4:]
+    async def clear(self, user_id: str) -> None:
         async with _lock_for(self._filename):
             data = await self._data()
-            data.pop(phone_tail, None)
+            data.pop(user_id, None)
             await _write_json(self._filename, data)
 
 class UserStore:
@@ -318,7 +332,7 @@ class TicketStore:
         self._filename = filename
 
     async def all(self) -> list[dict]:
-        return await _read_json(self._filename)
+        return await asyncio.to_thread(business_db.all_records, _DATA_DIR, self._filename, "ticket_id")
 
     async def create(
         self,
@@ -329,6 +343,8 @@ class TicketStore:
         contact: str = "",
         order_id: str = "",
         priority: str = "normal",
+        user_id: str = "",
+        group: str = "after_sales_a",
     ) -> dict:
         ticket = {
             "ticket_id": "TK" + uuid.uuid4().hex[:10].upper(),
@@ -338,14 +354,91 @@ class TicketStore:
             "contact": contact,
             "order_id": order_id,
             "priority": priority,
+            "user_id": user_id,
+            "group": group,
             "status": "待处理",
             "created_at": now_cn(),
         }
-        async with _lock_for(self._filename):
-            tickets = await _read_json(self._filename)
-            tickets.append(ticket)
-            await _write_json(self._filename, tickets)
+        await asyncio.to_thread(business_db.add_record, _DATA_DIR, self._filename, "ticket_id", ticket)
         return ticket
+
+    async def remember_refund(self, confirmation):
+        def remember():
+            with business_db.transaction(_DATA_DIR) as db:
+                db.execute("DELETE FROM records WHERE collection='refund_confirmations' "
+                           "AND json_extract(data, '$.expires_at') < ?", (datetime.now().isoformat(),))
+                business_db.insert(db, "refund_confirmations", confirmation["operation_id"], confirmation)
+        await asyncio.to_thread(remember)
+
+    async def apply_refund_atomically(
+        self,
+        *,
+        user_id: str,
+        operation_id: str,
+        session_id: str,
+        amount: float,
+        title: str,
+        detail: str,
+        order_id: str,
+    ) -> dict:
+        """操作回执、工单和订单状态共同提交；每次重试读取首次结果。"""
+        def submit():
+            orders = order_store._filename
+            with business_db.transaction(_DATA_DIR, (orders, "order_id"),
+                                         (self._filename, "ticket_id")) as db:
+                key = order_id.strip().upper()
+                order = business_db.get(db, orders, key)
+                if not order or order.get("user_id") != user_id:
+                    raise LookupError("未查询到该订单")
+                receipt = business_db.get(db, "refund_operations", operation_id)
+                if receipt:
+                    if receipt["session_id"] != session_id:
+                        raise IdempotencyConflict("退款确认与当前会话不匹配")
+                    receipt = receipt["ticket"]
+                    if (receipt["user_id"], receipt["order_id"], receipt["amount"]) != (user_id, key, amount):
+                        raise IdempotencyConflict("同一退款操作的金额或订单已变化，请重新申请")
+                    return receipt
+                confirmation = business_db.get(db, "refund_confirmations", operation_id)
+                if not confirmation or (confirmation["user_id"], confirmation["order_id"], confirmation["session_id"]) != (user_id, key, session_id):
+                    raise ValueError("退款确认与当前会话或订单不匹配")
+                if datetime.fromisoformat(confirmation["expires_at"]) <= datetime.now():
+                    raise ValueError("退款确认已过期")
+                if confirmation["amount"] != amount or order["amount"] != amount:
+                    raise IdempotencyConflict("退款金额已变化，请重新确认")
+                if order["status"] != confirmation["order_status"]:
+                    raise ValueError("订单状态已变化，请重新确认")
+                if order["status"] not in {"待发货", "已发货", "已签收"}:
+                    raise ValueError("订单当前状态不支持退款")
+                ticket = {
+                    "ticket_id": "TK" + uuid.uuid4().hex[:10].upper(), "title": title,
+                    "detail": detail, "category": "refund", "contact": "", "order_id": key,
+                    "priority": "high", "user_id": user_id, "group": "after_sales_a",
+                    "refund_operation_id": operation_id, "amount": amount,
+                    "status": "待处理", "created_at": now_cn(),
+                }
+                business_db.insert(db, self._filename, ticket["ticket_id"], ticket)
+                order["status"] = "退款中"
+                business_db.save(db, orders, key, order)
+                db.execute("DELETE FROM records WHERE collection=? AND id=?",
+                           ("refund_confirmations", operation_id))
+                business_db.insert(db, "refund_operations", operation_id,
+                                   {"session_id": session_id, "ticket": ticket})
+                return ticket
+
+        return await asyncio.to_thread(submit)
+
+    async def refund_receipt(
+        self, *, operation_id: str, session_id: str, user_id: str, order_id: str,
+    ) -> dict | None:
+        def read():
+            with business_db.transaction(_DATA_DIR) as db:
+                receipt = business_db.get(db, "refund_operations", operation_id)
+                if receipt and receipt["session_id"] == session_id:
+                    ticket = receipt["ticket"]
+                    if (ticket["user_id"], ticket["order_id"]) == (user_id, order_id):
+                        return ticket
+
+        return await asyncio.to_thread(read)
 
     async def find_by_id(self, ticket_id: str) -> dict | None:
         ticket_id = ticket_id.strip().upper()
@@ -354,15 +447,9 @@ class TicketStore:
                 return t
         return None
 
-    async def update(self, ticket_id: str, **fields) -> dict | None:
-        async with _lock_for(self._filename):
-            tickets = await _read_json(self._filename)
-            for t in tickets:
-                if str(t.get("ticket_id", "")).upper() == ticket_id.strip().upper():
-                    t.update(fields)
-                    await _write_json(self._filename, tickets)
-                    return t
-        return None
+    async def update(self, ticket_id: str, *, expected=None, **fields) -> dict | None:
+        return await asyncio.to_thread(business_db.update, _DATA_DIR, self._filename, "ticket_id",
+                                       ticket_id.strip().upper(), fields, expected or {})
 
 
 order_store = OrderStore()

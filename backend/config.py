@@ -1,7 +1,8 @@
 # -*- coding: utf-8 -*-
 """全局配置（从 .env / 环境变量加载）。"""
+import json
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
 
@@ -34,6 +35,16 @@ class Settings:
     agent_name: str = "小云"
     # 品牌名（会写进系统提示词）
     brand_name: str = "云雀商城"
+
+    # ---- 认证配置 ----
+    # 仅本地演示可用；公网部署必须设为 false，并接入真实身份提供方。
+    demo_auth_enabled: bool = False
+    customer_tokens: dict[str, str] = field(default_factory=dict, repr=False)
+    admin_token: str | None = None
+    staff_token: str | None = None
+    staff_id: str = "staff_local"
+    staff_groups: tuple[str, ...] = ("after_sales_a",)
+    allowed_origins: tuple[str, ...] = ()
 
     # ---- 服务降级配置 ----
     degradation_enabled: bool = True
@@ -82,6 +93,21 @@ def get_settings() -> Settings:
         max_sessions=int(os.getenv("MAX_SESSIONS", "200")),
         agent_name=os.getenv("AGENT_NAME", "小云"),
         brand_name=os.getenv("BRAND_NAME", "云雀商城"),
+        demo_auth_enabled=_parse_bool(os.getenv("DEMO_AUTH_ENABLED", "false")),
+        customer_tokens=json.loads(os.getenv("CUSTOMER_TOKENS", "{}")),
+        admin_token=os.getenv("ADMIN_TOKEN") or None,
+        staff_token=os.getenv("STAFF_TOKEN") or None,
+        staff_id=os.getenv("STAFF_ID", "staff_local"),
+        staff_groups=tuple(
+            group.strip()
+            for group in os.getenv("STAFF_GROUPS", "after_sales_a").split(",")
+            if group.strip()
+        ),
+        allowed_origins=tuple(
+            origin.strip()
+            for origin in os.getenv("ALLOWED_ORIGINS", "").split(",")
+            if origin.strip()
+        ),
         degradation_enabled=_parse_bool(os.getenv("DEGRADATION_ENABLED", "true")),
         fallback_provider=os.getenv("FALLBACK_PROVIDER", "mock").strip().lower(),
         fallback_model=os.getenv("FALLBACK_MODEL", "offline-mock"),

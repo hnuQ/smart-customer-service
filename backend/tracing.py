@@ -17,6 +17,16 @@ from dataclasses import dataclass, field, asdict
 from datetime import datetime
 
 
+def _metrics(attrs):
+    numeric = {"message_chars", "chars", "args_chars", "result_chars", "ttft_ms",
+               "tool_rounds", "total_ms_all_stages"}
+    result = {k: v for k, v in (attrs or {}).items()
+              if k in numeric and type(v) in (int, float)}
+    if attrs and attrs.get("state") in ("success", "error", "failed"):
+        result["state"] = attrs["state"]
+    return result
+
+
 @dataclass
 class SpanRecord:
     """一个推理阶段的测量点（a span）。"""
@@ -57,8 +67,8 @@ class TraceRecord:
 
     id: str
     session_id: str
-    message: str
-    started_at: str
+    message_chars: int = 0
+    started_at: str = ""
     model_name: str = ""
     brand_name: str = "云雀商城"
     status: str = "running"   # running | done | failed
@@ -76,12 +86,13 @@ class TraceRecord:
         return {
             "id": self.id,
             "session_id": self.session_id,
-            "message": self.message[:80],
+            "message_chars": self.message_chars,
             "started_at": self.started_at,
             "model_name": self.model_name,
             "brand_name": self.brand_name,
             "status": self.status,
-            "error": self.error,
+            # 原始异常可能包含路径、凭证或业务数据，导出时仅保留失败状态。
+            "error": "服务处理失败" if self.error else None,
             "total_ms": round(self.total_ms, 1),
             "rounds": self.rounds,
             "tool_calls_num": self.tool_calls_num,
@@ -92,7 +103,6 @@ class TraceRecord:
 
     def detail(self) -> dict:
         d = self.summary()
-        d["message"] = self.message
         d["spans"] = [s.to_dict() for s in self.spans]
         d["events"] = list(self.events)
         d["tokens_chars"] = self.tokens_chars
@@ -108,7 +118,7 @@ class TraceRecorder:
         self.trace = TraceRecord(
             id="trc_" + uuid.uuid4().hex[:12],
             session_id=session_id,
-            message=message,
+            message_chars=len(message),
             started_at=datetime.now().isoformat(timespec="seconds"),
             model_name=model_name,
             brand_name=brand_name,
@@ -138,7 +148,7 @@ class TraceRecorder:
             kind=kind,
             parent=parent,
             start_ms=self.now(),
-            detail=detail or {},
+            detail=_metrics(detail),
             round_index=round_index,
         )
         self.trace.spans.append(span)
@@ -161,7 +171,7 @@ class TraceRecorder:
                 sp.end_ms = self.now()
                 sp.open = False
                 if attrs:
-                    sp.detail.update(attrs)
+                    sp.detail.update(_metrics(attrs))
             else:
                 remain.append(sp)
         self._open_stack = remain
@@ -174,7 +184,7 @@ class TraceRecorder:
             "name": name,
             "kind": kind,
             "at_ms": round(at_ms if at_ms is not None else self.now(), 1),
-            "note": note,
+
         })
 
     # ---- 快捷埋点信息 ----
@@ -210,7 +220,7 @@ class TraceRecorder:
         self._open_stack = []
         self.trace.total_ms = round(self.now(), 1)
         self.trace.status = "failed"
-        self.trace.error = error
+        self.trace.error = "服务处理失败"
 
 
 class TraceStore:
@@ -289,8 +299,7 @@ class TraceStore:
         if search:
             kw = search.lower()
             items = [t for t in items
-                     if kw in t.message.lower()
-                     or kw in t.id.lower()
+                     if kw in t.id.lower()
                      or any(kw in w.lower() for w in t.tools)
                      or (t.model_name and kw in t.model_name.lower())]
         return list(reversed(items[-limit:]))
@@ -398,10 +407,10 @@ class TraceStore:
         root = {"id": "__root__", "kind": "root",
                 "name": "处理消息 chat", "value": max(trace.total_ms, 0.1),
                 "count": 1, "children": [], "parent": None, "detail": {
-                    "message": trace.message,
+                    "message_chars": trace.message_chars,
                     "model": trace.model_name,
                     "status": trace.status,
-                    "error": trace.error,
+                    "error": "服务处理失败" if trace.error else None,
                 }}
         for sp in trace.spans:
             node = nodes[sp.id]

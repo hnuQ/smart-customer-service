@@ -3,13 +3,13 @@
 
 全部走内存 TraceStore，不依赖数据库。
 """
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
 
 from .tracing import trace_store
 
 
-def create_debug_router(manager) -> APIRouter:
-    router = APIRouter(prefix="/api/debug", tags=["debug"])
+def create_debug_router(manager, require_staff) -> APIRouter:
+    router = APIRouter(prefix="/api/debug", tags=["debug"], dependencies=[Depends(require_staff)])
 
     @router.get("/summary")
     async def summary() -> dict:
@@ -18,7 +18,7 @@ def create_debug_router(manager) -> APIRouter:
     @router.get("/traces")
     async def list_traces(
         limit: int = Query(50, ge=1, le=200),
-        q: str | None = Query(None, description="模糊搜索：消息文字/工具名/trace_id"),
+        q: str | None = Query(None, description="模糊搜索：模型名/工具名/trace_id"),
         session_id: str | None = Query(None),
     ) -> dict:
         items = trace_store.list_recent(limit=limit, search=q, session_id=session_id)

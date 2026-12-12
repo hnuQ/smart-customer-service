@@ -1,12 +1,14 @@
 /* 云雀商城智能客服前端
  * 通过 SSE（POST /api/chat）接收 AgentScope 事件流：
- * thinking / delta / tool_call / tool_call_args / tool_result / done / error
+ * delta / tool_call / tool_result / done / error
  */
 (function () {
   "use strict";
 
   const LS_KEY = "yk_cs_session";
+  const TOKEN_KEY = "yk_cs_token";
   const state = {
+    token: localStorage.getItem(TOKEN_KEY) || "",
     config: null,
     sessionId: null,
     streaming: false,
@@ -78,7 +80,9 @@
   }
 
   async function api(url, opts) {
-    const res = await fetch(url, opts);
+    const headers = new Headers(opts?.headers || {});
+    if (state.token) headers.set("Authorization", `Bearer ${state.token}`);
+    const res = await fetch(url, { ...opts, headers });
     if (!res.ok) throw Object.assign(new Error(`HTTP ${res.status}`), { status: res.status });
     return res.json();
   }
@@ -119,17 +123,6 @@
     return line;
   }
 
-  function showThinking(slotEl, open) {
-    if (slotEl.thinkingEl) return slotEl.thinkingEl;
-    const wrap = document.createElement("div");
-    wrap.className = "thinking";
-    wrap.innerHTML = `<details${open === false ? "" : " open"}><summary>🧠 思考过程</summary><div class="body"></div></details>`;
-    slotEl.main.appendChild(wrap);
-    slotEl.thinkingEl = wrap.querySelector(".body");
-    scrollBottom();
-    return slotEl.thinkingEl;
-  }
-
   function addToolCard(slotEl, id, name) {
     const meta = toolMeta(name);
     const card = document.createElement("div");
@@ -145,10 +138,8 @@
         <span class="chev">›</span>
       </div>
       <div class="body">
-        <div class="sec-label">请求参数</div>
-        <pre class="args">（等待参数…）</pre>
-        <div class="sec-label">返回结果</div>
-        <pre class="result">（等待结果…）</pre>
+        <div class="sec-label">调用信息</div>
+        <pre class="result">参数与结果对客户不可见</pre>
       </div>`;
     card.querySelector(".head").addEventListener("click", () => {
       card.classList.toggle("open");
@@ -168,26 +159,8 @@
     st.textContent = "✓ 已完成";
   }
 
-  function prettyArgs(raw) {
-    let t = (raw || "").trim();
-    if (!t) return "（无参数）";
-    try { t = JSON.stringify(JSON.parse(t), null, 2); } catch (_) { /* 非 JSON */ }
-    return t;
-  }
-
-  function prettyToolResult(raw) {
-    if (!raw) return "(空结果)";
-    let text = raw;
-    try {
-      const json = JSON.parse(raw);
-      text = JSON.stringify(json, null, 2);
-    } catch (_) { /* 非 JSON */ }
-    return text.length > 1600 ? text.slice(0, 1600) + "…" : text;
-  }
-
-  function fillToolBody(card, argsRaw, resultRaw) {
-    card.querySelector(".args").textContent = prettyArgs(argsRaw);
-    card.querySelector(".result").textContent = prettyToolResult(resultRaw);
+  function fillToolBody(card) {
+    card.querySelector(".result").textContent = "调用已完成，详细数据不对客户展示";
   }
 
   function createAssistantSlot() {
@@ -208,7 +181,6 @@
       time: wrap.querySelector(".time"),
       text: "",
       tools: {},
-      thinkingEl: null,
       buf: null,
     };
   }
@@ -232,7 +204,7 @@
 
     fetch("/api/chat", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", ...(state.token ? { Authorization: `Bearer ${state.token}` } : {}) },
       body: JSON.stringify({ session_id: state.sessionId, message }),
     })
       .then(async (res) => {
@@ -286,11 +258,7 @@
         if (statusLine) statusLine.remove();
         break;
       case "thinking":
-        if (data.delta) {
-          const t = showThinking(slot);
-          t.textContent += data.delta;
-          scrollBottom();
-        }
+        // 服务端不再返回内部推理文本。
         break;
       case "delta":
         if (data.text) { slot.text += data.text; renderBubble(slot); }
@@ -298,16 +266,11 @@
       case "tool_call":
         if (data.id && data.name) addToolCard(slot, data.id, data.name);
         break;
-      case "tool_call_args":
-        if (data.id && slot.tools[data.id]) {
-          slot.tools[data.id].dataset.args = data.args || "";
-        }
-        break;
       case "tool_result":
         if (data.id && slot.tools[data.id]) {
           const card = slot.tools[data.id];
           markToolDone(card);
-          fillToolBody(card, card.dataset.args, data.result);
+          fillToolBody(card);
           scrollBottom();
         }
         break;
@@ -382,14 +345,10 @@
         const slot = createAssistantSlot();
         slot.text = m.text || "";
         renderBubble(slot);
-        if ((m.thinking || "").trim()) {
-          const t = showThinking(slot, false);
-          t.textContent = m.thinking;
-        }
         for (const tc of m.tool_calls || []) {
           const card = addToolCard(slot, tc.id, tc.name);
           markToolDone(card);
-          fillToolBody(card, tc.args || "", tc.result);
+          fillToolBody(card);
         }
       }
     }

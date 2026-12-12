@@ -31,7 +31,6 @@ class HistoryMessage(BaseModel):
 
     role: Literal["user", "assistant"]
     text: str = ""
-    thinking: str = ""
     tool_calls: list[dict] = Field(default_factory=list)
 
 

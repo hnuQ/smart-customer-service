@@ -2,6 +2,8 @@
 "use strict";
 
 const $ = (s) => document.querySelector(s);
+let authToken = localStorage.getItem("yk_debug_token") || sessionStorage.getItem("yk_debug_token") || "";
+
 const state = {
   traces: [],          // trace summary list
   currentTraceId: null,
@@ -35,7 +37,9 @@ function toast(msg) {
   setTimeout(() => el.classList.remove("show"), 2200);
 }
 async function api(path, opts) {
-  const r = await fetch(path, opts);
+  const headers = new Headers(opts?.headers || {});
+  if (authToken) headers.set("Authorization", `Bearer ${authToken}`);
+  const r = await fetch(path, { ...opts, headers });
   if (!r.ok) throw new Error("HTTP " + r.status);
   return r.json();
 }
@@ -87,7 +91,7 @@ function traceRowHtml(t, sel) {
   <div class="trace-item ${sel ? "sel" : ""}" data-id="${t.id}">
     <span class="id">${t.id.slice(4, 12)}</span>
     <span class="st ${t.status}">${t.status === "done" ? "完成" : t.status === "failed" ? "失败" : "进行中"}</span>
-    <span class="msg" title="${escapeHtml(t.message)}">${escapeHtml(t.message)}</span>
+    <span class="msg">消息 ${t.message_chars || 0} 字符（正文不导出）</span>
     <span class="trace-tools">${tools}</span>
     <span class="dur">${fmtMs(t.total_ms)}</span>
     <span class="meta">${(t.started_at || "").slice(11, 19)}</span>
@@ -95,7 +99,7 @@ function traceRowHtml(t, sel) {
 }
 
 function optionHtml(t) {
-  const label = `[${t.id.slice(4, 12)}] ${t.message.slice(0, 26)}${t.message.length > 26 ? "…" : ""} (${fmtMs(t.total_ms)})`;
+  const label = `[${t.id.slice(4, 12)}] ${t.message_chars || 0} 字符 (${fmtMs(t.total_ms)})`;
   return `<option value="${t.id}">${escapeHtml(label)}</option>`;
 }
 
@@ -293,7 +297,7 @@ function buildSpanTreeFromTrace(t) {
   const root = {
     id: "__root__", kind: "root", name: "处理消息 chat", parent: null,
     value: t.total_ms, status: t.status, detail: {
-      message: t.message, model: t.model_name, status: t.status,
+      message_chars: t.message_chars || 0, model: t.model_name, status: t.status,
       rounds: t.rounds, ttft_ms: t.ttft_ms, tools: (t.tools || []).join(","),
     }, children: [],
   };
