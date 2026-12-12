@@ -78,9 +78,12 @@ async function loadSession(sid) {
 }
 
 /* ---------------- 工单 ---------------- */
+let assignableTicketGroups = [];
+
 async function refreshTickets() {
   const data = await api("/api/admin/tickets");
   allTickets = data.tickets || [];
+  assignableTicketGroups = data.assignable_groups || [];
   renderTickets();
 }
 
@@ -121,6 +124,11 @@ function openTicket(id) {
         ["待处理", "处理中", "已完成", "已转人工"].map((s) => "<option " + (s === t.status ? "selected" : "") + ">" + s + "</option>").join("") +
       "</select></label>" +
       '<label>受理人 <input id="ticketAssignee" value="' + esc(t.assignee || "") + '"></label>' +
+      (!t.group && assignableTicketGroups.length
+        ? '<label>客服组<select id="ticketGroup"><option value="">未分组</option>' +
+          assignableTicketGroups.map((group) => '<option value="' + esc(group) + '">' + esc(group) + '</option>').join("") +
+          '</select></label>'
+        : "") +
       '<label>回复内容 <textarea id="ticketReply" rows="3">' + esc(t.reply || "") + "</textarea></label>" +
     "</div>";
   $("#ticketModal")._tid = t.ticket_id;
@@ -134,6 +142,8 @@ async function saveTicket() {
     assignee: $("#ticketAssignee").value.trim(),
     reply: $("#ticketReply").value.trim()
   };
+  const group = $("#ticketGroup")?.value;
+  if (group) body.group = group;
   try {
     await api("/api/admin/tickets/" + id, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
     $("#ticketModal").classList.add("hidden");
