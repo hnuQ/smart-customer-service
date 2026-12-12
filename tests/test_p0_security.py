@@ -204,6 +204,33 @@ async def test_two_staff_groups_only_see_and_update_authorized_tickets(client, t
     assert len(visible_admin) == 2
 
 
+async def test_only_admin_can_route_an_imported_ungrouped_ticket(client):
+    path = "/api/admin/tickets"
+    admin, staff_a, staff_b = (AUTH_HEADERS[role] for role in ("admin", "staff_a", "staff_b"))
+    listing = (await client.get(path, headers=admin)).json()
+    legacy = next(ticket for ticket in listing["tickets"] if not ticket.get("group"))
+    ticket_id = legacy["ticket_id"]
+    detail = f"{path}/{ticket_id}"
+
+    assert (await client.get(path, headers=staff_b)).json()["tickets"] == []
+    assert (await client.patch(detail, headers=staff_b, json={"group": "after_sales_b"})).status_code == 403
+    assert (await client.patch(detail, headers=admin, json={"group": "unknown"})).status_code == 400
+    assert "after_sales_b" in listing["assignable_groups"]
+    assigned = await client.patch(detail, headers=admin, json={"group": "after_sales_b"})
+    assert assigned.status_code == 200
+    assert assigned.json()["ticket"]["group"] == "after_sales_b"
+    assert not assigned.json()["ticket"].get("user_id")
+
+    visible = (await client.get(path, headers=staff_b)).json()
+    assert "assignable_groups" not in visible
+    assert {ticket["ticket_id"] for ticket in visible["tickets"]} == {ticket_id}
+    assert (await client.get(path, headers=staff_a)).json()["tickets"] == []
+    assert (await client.patch(detail, headers=staff_b, json={"status": "处理中"})).status_code == 200
+    assert (await client.patch(detail, headers=staff_b, json={"group": "after_sales_a"})).status_code == 403
+    assert (await client.patch(detail, headers=admin, json={"group": "after_sales_a"})).status_code == 409
+    assert (await client.get(f"/api/tickets/{ticket_id}", headers=AUTH_HEADERS["customer_a"])).status_code == 404
+
+
 async def test_tools_cannot_override_identity_through_arguments():
     from backend.tools import build_toolkit
 
@@ -408,6 +435,83 @@ async def test_configured_customer_refund_runs_under_sdk_permissions(monkeypatch
         agent, "我想把 SO20260812003 这个订单退了")])
     assert "event: error" not in payload
     assert (await refunds.order_store.find_by_id("SO20260812003"))["status"] == "退款中"
+
+
+@pytest.mark.parametrize("explicit", [True, False])
+@pytest.mark.parametrize("lost_before_reply", [True, False])
+async def test_chat_refund_retry_returns_original_ticket(client, monkeypatch, explicit, lost_before_reply):
+    customer = AUTH_HEADERS["customer_a"]
+    created = await client.post("/api/sessions", headers=customer)
+    session_id = created.json()["session_id"]
+
+    async def chat(message, session=session_id, headers=customer):
+        return await client.post("/api/chat", headers=headers, json={
+            "session_id": session, "message": message,
+        })
+
+    message = "我想把 SO20260812003 这个订单退了"
+    if explicit:
+        policy = await chat("SO20260812003 订单可以退款吗？")
+        assert "确认退款" in policy.text
+        message = "确认退款"
+    if lost_before_reply:
+        # 事务已提交，模拟 SSE 在写入会话回执前中断。
+        def interrupt_after_commit(*args):
+            raise RuntimeError("reply interrupted")
+
+        with monkeypatch.context() as interruption:
+            interruption.setattr(refunds, "_record_refund_result", interrupt_after_commit)
+            assert (await chat(message)).status_code == 200
+    else:
+        # 丢弃首次提交的 SSE 正文，再通过相同会话重发确认。
+        assert (await chat(message)).status_code == 200
+    admin = AUTH_HEADERS["admin"]
+
+    async def refund_tickets():
+        response = await client.get("/api/admin/tickets", headers=admin)
+        return [ticket["ticket_id"] for ticket in response.json()["tickets"]
+                if ticket.get("refund_operation_id")]
+
+    [ticket_id] = await refund_tickets()
+    for _ in range(2):
+        retry = await chat(message)
+        assert ticket_id in retry.text
+        assert "event: done" in retry.text
+
+    other_session = (await client.post("/api/sessions", headers=customer)).json()["session_id"]
+    assert ticket_id not in (await chat("确认退款", session=other_session)).text
+    assert (await chat(message, headers=AUTH_HEADERS["customer_b"])).status_code == 404
+    await chat("你好")
+    assert ticket_id not in (await chat(message)).text
+    assert await refund_tickets() == [ticket_id]
+
+
+async def test_chat_refund_confirmation_retries_after_rolled_back_write(client, monkeypatch):
+    from backend.store import business_db
+
+    customer = AUTH_HEADERS["customer_a"]
+    session = (await client.post("/api/sessions", headers=customer)).json()["session_id"]
+    payload = {"session_id": session, "message": "SO20260812003 订单可以退款吗？"}
+    assert "确认退款" in (await client.post("/api/chat", headers=customer, json=payload)).text
+    payload["message"] = "确认退款"
+
+    def fail_write(*args):
+        raise RuntimeError("order write interrupted")
+
+    with monkeypatch.context() as interruption:
+        interruption.setattr(business_db, "save", fail_write)
+        assert (await client.post("/api/chat", headers=customer, json=payload)).status_code == 200
+    listing = await client.get("/api/admin/tickets", headers=AUTH_HEADERS["admin"])
+    assert not any(ticket.get("refund_operation_id") for ticket in listing.json()["tickets"])
+
+    reply = await client.post("/api/chat", headers=customer, json=payload)
+    listing = await client.get("/api/admin/tickets", headers=AUTH_HEADERS["admin"])
+    [ticket] = [ticket for ticket in listing.json()["tickets"] if ticket.get("refund_operation_id")]
+    text = "".join(
+        json.loads(event.split("\ndata: ", 1)[1])["text"]
+        for event in reply.text.split("\n\n") if event.startswith("event: delta\n")
+    )
+    assert ticket["ticket_id"] in text
 
 
 async def test_non_demo_cancel_requires_exact_customer_confirmation():

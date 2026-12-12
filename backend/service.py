@@ -22,13 +22,14 @@ from agentscope.event import (
 )
 from agentscope.message import Msg, UserMsg, TextBlock
 
+from . import telemetry
 from .config import Settings
 from .session_manager import SessionRuntime
 from .store import handoff
-from .tools.support import HANDOFF_TICKET_KEY
 from .tools import TOOL_NAMES
+from .tools.refunds import is_refund_confirmation, is_refund_request, replay_refund
+from .tools.support import HANDOFF_TICKET_KEY
 from .tracing import TraceRecorder
-from . import telemetry
 
 def _sse(payload: dict) -> str:
     """把事件字典编码为一条 SSE 消息。"""
@@ -93,6 +94,15 @@ class ChatStreamer:
 
         try:
             user_message = UserMsg(name="用户", content=[TextBlock(text=message)])
+            if is_refund_confirmation(message) or is_refund_request(message):
+                receipt = await replay_refund(agent.state, user_message)
+                if receipt is not None:
+                    agent.state.context.extend([user_message, Msg(
+                        name=self._settings.agent_name, role="assistant", content=[TextBlock(text=receipt)],
+                    )])
+                    yield _sse({"event": "delta", "data": {"text": receipt}})
+                    yield _sse({"event": "done", "data": {"finished_reason": "completed"}})
+                    return
             async with aclosing(agent.reply_stream(user_message)) as events:
                 async for evt in events:
                     self._trace(self._instrument, evt)

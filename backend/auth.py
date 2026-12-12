@@ -137,3 +137,11 @@ def can_access_ticket(identity: AuthContext, ticket: dict) -> bool:
     if identity.role == "staff":
         return ticket.get("group") in identity.groups
     return ticket.get("user_id") == identity.user_id
+
+
+def assignable_ticket_groups() -> list[str]:
+    settings = get_settings()
+    groups = set(settings.staff_groups) if settings.staff_token else set()
+    if settings.demo_auth_enabled and settings.model_provider == "mock":
+        groups.update(group for identity in _DEMO_IDENTITIES.values() for group in identity.groups)
+    return sorted(groups)

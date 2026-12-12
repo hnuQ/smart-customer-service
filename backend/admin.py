@@ -10,8 +10,8 @@ from typing import Literal
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
+from .auth import assignable_ticket_groups, can_access_ticket, require_admin
 from .store import handoff
-from .auth import can_access_ticket, require_admin
 from .store.mock_store import (
     cart_store,
     faq_store,
@@ -87,13 +87,17 @@ def create_admin_router(manager, require_staff) -> APIRouter:
         for t in items:
             t["category_cn"] = _CATEGORY_CN.get(t.get("category"), t.get("category"))
         items.sort(key=lambda t: t.get("created_at", ""), reverse=True)
-        return {"tickets": items}
+        result = {"tickets": items}
+        if identity.role == "admin":
+            result["assignable_groups"] = assignable_ticket_groups()
+        return result
 
     class TicketUpdate(BaseModel):
         status: str | None = Field(default=None, description="状态：待处理/处理中/已完成/已转人工")
         assignee: str | None = None
         reply: str | None = None
         note: str | None = None
+        group: str | None = None
 
     @router.patch("/tickets/{ticket_id}")
     async def update_ticket(ticket_id: str, body: TicketUpdate, identity=Depends(require_staff)) -> dict:
@@ -105,6 +109,18 @@ def create_admin_router(manager, require_staff) -> APIRouter:
         if existing.get("handoff"):
             raise HTTPException(status_code=409, detail="请使用人工会话操作")
         updates: dict = {}
+        expected: dict = {}
+        if body.group is not None:
+            if identity.role != "admin":
+                raise HTTPException(status_code=403, detail="仅管理员可为历史工单分组")
+            if body.group not in assignable_ticket_groups():
+                raise HTTPException(status_code=400, detail="请选择已配置的客服组")
+            current_group = existing.get("group")
+            if current_group and current_group != body.group:
+                raise HTTPException(status_code=409, detail="工单已分组")
+            if not current_group:
+                updates["group"] = body.group
+                expected["group"] = current_group
         if body.status is not None:
             if body.status not in _TICKET_STATUS:
                 raise HTTPException(status_code=400, detail="非法状态")
@@ -116,8 +132,10 @@ def create_admin_router(manager, require_staff) -> APIRouter:
         if body.reply is not None:
             updates["reply"] = body.reply
             updates["replied_at"] = now_cn_reply()
-        ticket = await ticket_store.update(ticket_id, **updates) if updates else await ticket_store.find_by_id(ticket_id)
+        ticket = await ticket_store.update(ticket_id, expected=expected, **updates) if updates else existing
         if not ticket:
+            if expected:
+                raise HTTPException(status_code=409, detail="工单分组已变化，请刷新")
             raise HTTPException(status_code=404, detail="工单不存在")
         ticket["category_cn"] = _CATEGORY_CN.get(ticket.get("category"), ticket.get("category"))
         return {"ticket": ticket}

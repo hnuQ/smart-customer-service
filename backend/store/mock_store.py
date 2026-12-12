@@ -429,6 +429,19 @@ class TicketStore:
 
         return await asyncio.to_thread(submit)
 
+    async def refund_receipt(
+        self, *, operation_id: str, session_id: str, user_id: str, order_id: str,
+    ) -> dict | None:
+        def read():
+            with business_db.transaction(_DATA_DIR) as db:
+                receipt = business_db.get(db, "refund_operations", operation_id)
+                if receipt and receipt["session_id"] == session_id:
+                    ticket = receipt["ticket"]
+                    if (ticket["user_id"], ticket["order_id"]) == (user_id, order_id):
+                        return ticket
+
+        return await asyncio.to_thread(read)
+
     async def find_by_id(self, ticket_id: str) -> dict | None:
         ticket_id = ticket_id.strip().upper()
         for t in await self.all():
@@ -436,9 +449,9 @@ class TicketStore:
                 return t
         return None
 
-    async def update(self, ticket_id: str, **fields) -> dict | None:
+    async def update(self, ticket_id: str, *, expected=None, **fields) -> dict | None:
         return await asyncio.to_thread(business_db.update, _DATA_DIR, self._filename, "ticket_id",
-                                       ticket_id.strip().upper(), fields, {})
+                                       ticket_id.strip().upper(), fields, expected or {})
 
 
 order_store = OrderStore()
