@@ -581,6 +581,27 @@ async def test_chat_refund_confirmation_retries_after_rolled_back_write(client, 
     assert ticket["ticket_id"] in text
 
 
+async def test_checkout_retries_after_lost_reply(client, monkeypatch):
+    headers = AUTH_HEADERS["customer_a"]
+    sid = (await client.post("/api/sessions", headers=headers)).json()["session_id"]
+    payload = {"session_id": sid, "message": "手机号后四位 3721，按购物车下单，送到文三路 199 号"}
+    before = await shop.order_store.all()
+
+    def lose_reply(*args):
+        raise RuntimeError("lost checkout reply")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(shop, "_order_result", lose_reply)
+        await client.post("/api/chat", headers=headers, json=payload)
+    [order] = [row for row in await shop.order_store.all() if row not in before]
+    for _ in range(2):
+        retry = await client.post("/api/chat", headers=headers, json=payload)
+        assert order["order_id"] in retry.text
+        assert "event: done" in retry.text
+    assert len(await shop.order_store.all()) == len(before) + 1
+    assert not await shop.cart_store.get("U10001")
+
+
 async def test_non_demo_cancel_requires_exact_customer_confirmation():
     from agentscope.message import UserMsg
     state = _state()

@@ -1,7 +1,10 @@
 # -*- coding: utf-8 -*-
 """售前购买工具：商品浏览 / 购物车 / 下单 / 支付。"""
+import hashlib
+import json
+
 from ..auth import confirm_write, identity_from_state
-from ..store.mock_store import cart_store, order_store, product_store, user_store
+from ..store.mock_store import IdempotencyConflict, cart_store, order_store, product_store, user_store
 
 
 def _product_brief(p: dict) -> dict:
@@ -134,6 +137,29 @@ async def update_cart_item(phone_tail: str, sku: str, qty: int, **injected) -> d
     return {"success": True, "cart": cart}
 
 
+def _digest(*values):
+    payload = json.dumps(values, sort_keys=True, ensure_ascii=False)
+    return hashlib.sha256(payload.encode()).hexdigest()
+
+
+async def replay_checkout(state, text):
+    """在模型看到空购物车之前恢复已提交的回执。"""
+    text = text.strip()
+    attempt = state.middle_context.get("checkout_attempt")
+    if text.startswith("确认下单 "):
+        user_id = identity_from_state(state).user_id
+        operation_id = _digest(user_id, text)
+    elif attempt and attempt["text"] == text:
+        user_id = identity_from_state(state).user_id
+        operation_id = attempt["id"]
+    else:
+        state.middle_context.pop("checkout_attempt", None)
+        return None
+    receipt = await order_store.checkout_receipt(operation_id, user_id)
+    if receipt:
+        return _order_result(receipt["order"], receipt["intent"]["coupon"])["message"]
+
+
 async def place_order(
     phone_tail: str,
     address: str,
@@ -158,7 +184,22 @@ async def place_order(
             or address.startswith(("手机号", "手机尾号", "电话", "还没", "暂未", "待补充"))
             or address in {"默认地址", "同上"}):
         return {"success": False, "message": "请提供完整的收货地址后再下单"}
-    sku_rows = items if items else await cart_store.get(identity.user_id)
+    state = injected["_agent_state"]
+    message = next((m for m in reversed(state.context) if m.role == "user"), None)
+    if not message:
+        return {"success": False, "message": "请先核对下单内容"}
+    text = (message.get_text_content() or "").strip()
+    demo = state.middle_context.get("_demo") is True
+    operation_id = _digest(identity.user_id, message.id if demo else text)
+    request_key = _digest(address, items or [], use_coupon)
+    previous = await order_store.checkout_receipt(operation_id, identity.user_id)
+    if previous:
+        if previous["intent"]["request_key"] != request_key:
+            return {"success": False, "message": "下单内容已变化，请重新确认"}
+        return _order_result(previous["order"], previous["intent"]["coupon"])
+
+    cart = None if items else await cart_store.snapshot(identity.user_id)
+    sku_rows = items or cart["items"]
     if not sku_rows:
         return {"success": False, "message": "购物车是空的，请先加入商品再下单"}
 
@@ -172,7 +213,7 @@ async def place_order(
             return {"success": False, "message": f"「{p['name']}」库存不足"}
         subtotal = round(p["price"] * qty, 2)
         amount += subtotal
-        detail.append({"name": p["name"], "qty": qty, "price": p["price"]})
+        detail.append({"sku": p["sku"], "name": p["name"], "qty": qty, "price": p["price"]})
     amount = round(amount, 2)
 
     coupon = None
@@ -187,18 +228,29 @@ async def place_order(
                 break
 
     summary = "、".join(f"{line['name']}×{line['qty']}" for line in detail)
-    confirmation = confirm_write(injected["_agent_state"], f"下单 {summary} 合计{amount}元 地址 {address}")
+    revision = cart["revision"] if cart else None
+    # 即使商品和总价相同，重新加购或新发起的指定商品订单也要重新确认。
+    if not demo and not text.startswith("确认下单 "):
+        state.middle_context["checkout_source"] = message.id
+    source = state.middle_context.get("checkout_source", message.id)
+    ref = _digest(source, revision, detail, request_key, coupon)[:16]
+    confirmation = confirm_write(state, f"下单 [{ref}] {summary} 合计{amount}元 地址 {address}")
     if confirmation:
+        state.middle_context["checkout_source"] = source
         return confirmation
-    order = await order_store.create(
-        user_id=identity.user_id,
-        phone_tail=phone_tail,
-        items=detail,
-        amount=amount,
-        address=address,
-    )
-    # 下单成功后清空该用户购物车，避免残留商品导致下次结算金额翻倍
-    await cart_store.clear(identity.user_id)
+    state.middle_context["checkout_attempt"] = {"id": operation_id, "text": text}
+    try:
+        order = await order_store.create(
+            user_id=identity.user_id, phone_tail=phone_tail, items=detail, amount=amount,
+            address=address, operation_id=operation_id, cart_revision=revision,
+            coupon=coupon, request_key=request_key,
+        )
+    except IdempotencyConflict as exc:
+        return {"success": False, "message": str(exc)}
+    return _order_result(order, coupon)
+
+
+def _order_result(order, coupon):
     return {
         "success": True,
         "order_id": order["order_id"],
