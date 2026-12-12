@@ -256,19 +256,46 @@ async def test_account_only_routing(client, monkeypatch):
     assert claim.status_code == 200
 
 
-@pytest.mark.parametrize("preference, expected", [("after_sales_a", ""), ("west,east", "west")])
-async def test_multiple_custom_groups(monkeypatch, preference, expected):
-    from backend.store.mock_store import ticket_store
-
+def _configure_two_teams(monkeypatch, preference):
     monkeypatch.setenv("DEMO_AUTH_ENABLED", "false")
+    monkeypatch.setenv("ADMIN_TOKEN", "test-admin")
     monkeypatch.setenv("STAFF_TOKEN", "")
     monkeypatch.setenv("STAFF_GROUPS", preference)
     monkeypatch.setenv("STAFF_ACCOUNTS", json.dumps({
         name: {"token": name, "groups": [name]} for name in ["east", "west"]
     }))
     get_settings.cache_clear()
+
+
+@pytest.mark.parametrize("preference, expected", [("after_sales_a", ""), ("west,east", "west")])
+async def test_multiple_custom_groups(monkeypatch, preference, expected):
+    from backend.store.mock_store import ticket_store
+
+    _configure_two_teams(monkeypatch, preference)
     result = await support.create_ticket("test", "detail", _agent_state=_state())
     assert (await ticket_store.find_by_id(result["ticket_id"]))["group"] == expected
+
+
+async def test_ambiguous_handoff_is_admin_only(client, monkeypatch):
+    _configure_two_teams(monkeypatch, "after_sales_a")
+    handoff = await support.transfer_to_human("test", _agent_state=_state())
+    ticket_id = handoff["ticket_id"]
+    path = "/api/admin/tickets"
+    action = f"{path}/{ticket_id}/handoff"
+    for team in ("east", "west"):
+        staff = {"Authorization": f"Bearer {team}"}
+        listing = await client.get(path, headers=staff)
+        assert listing.status_code == 200
+        assert ticket_id not in {t["ticket_id"] for t in listing.json()["tickets"]}
+        denied = await client.post(action, headers=staff, json={"action": "claim"})
+        assert denied.status_code == 404
+
+    admin = {"Authorization": "Bearer test-admin"}
+    listing = await client.get(path, headers=admin)
+    assert ticket_id in {t["ticket_id"] for t in listing.json()["tickets"]}
+    claimed = await client.post(action, headers=admin, json={"action": "claim"})
+    assert claimed.status_code == 200
+    assert claimed.json()["can_handle"] is True
 
 
 async def test_tools_cannot_override_identity_through_arguments():
