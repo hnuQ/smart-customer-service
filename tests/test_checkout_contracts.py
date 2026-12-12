@@ -28,6 +28,7 @@ def confirmation(reply):
     (next(q for q in QUICK_PROMPTS if "下单" in q), "文三路 199 号"),
     ("手机号后四位 3721，下单，送到西湖区文一路 88 号 2 单元", "西湖区文一路 88 号 2 单元"),
     ("手机号后四位 3721，下单，地址：文一路 1234 号", "文一路 1234 号"),
+    ("手机号后四位 3721，下单，地址用为民路 16 号", "为民路 16 号"),
 ])
 async def test_checkout_requires_current_details(customer, request_text, address):
     await cart_store.clear("U10001")
@@ -50,7 +51,10 @@ async def test_checkout_requires_current_details(customer, request_text, address
     assert await cart_store.get("U10001") == []
 
 
-@pytest.mark.parametrize("suffix", ["", "，地址：", "，地址用手机号", "，地址用，", "，地址是默认地址"])
+@pytest.mark.parametrize("suffix", [
+    "", "，地址：", "，地址用手机号", "，地址用，", "，地址是默认地址",
+    "，地址还没填", "，地址还没想好", "，地址用手机号后四位 3721", "，地址：待补充",
+])
 async def test_no_invented_address(suffix):
     agent = _make_agent()
     await cart_store.add("U10001", "P1001")

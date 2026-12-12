@@ -525,9 +525,17 @@ class OfflineChatModel(ChatModelBase):
         return ""
 
     def _address(self, text: str) -> str:
-        # 只读取明确标记的地址，保留门牌、楼栋和单元。确认文本也使用“地址”标记。
-        match = re.search(r"(?:地址\s*[用是为：:]?|送到|寄到|配送至)\s*(.*)", text)
-        return match.group(1).strip(" ，,。！!：:") if match else ""
+        # 确认文本由下单工具生成，地址开头的“为”等字属于地名。
+        if text.startswith("确认下单 "):
+            return text.partition("元 地址 ")[2].strip()
+        match = re.search(r"(?:地址(?:[用是为：:]|\s+)|送到|寄到|配送至)\s*(.*)", text)
+        if not match:
+            return ""
+        address = match.group(1).strip(" ，,。！!：:")
+        # 离线规则只处理有地点线索的地址，无法识别时请用户补充。
+        if not re.search(r"路|街|巷|弄|大道|小区|村|镇|大厦|广场|园区|楼|栋|室|\d+\s*号", address):
+            return ""
+        return address
 
     def _ticket_title(self, text: str) -> str:
         text = text.strip().replace("\n", " ")

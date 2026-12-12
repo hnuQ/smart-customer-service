@@ -154,7 +154,9 @@ async def place_order(
         return {"success": False, "message": "手机号后四位与当前登录账号不一致"}
     phone_tail = identity.phone_tail
     address = address.strip()
-    if not any(char.isalpha() for char in address) or address in {"手机号", "默认地址", "同上"}:
+    if (not any(char.isalpha() for char in address)
+            or address.startswith(("手机号", "手机尾号", "电话", "还没", "暂未", "待补充"))
+            or address in {"默认地址", "同上"}):
         return {"success": False, "message": "请提供完整的收货地址后再下单"}
     sku_rows = items if items else await cart_store.get(identity.user_id)
     if not sku_rows:
