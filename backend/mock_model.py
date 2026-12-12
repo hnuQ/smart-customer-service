@@ -262,6 +262,17 @@ class OfflineChatModel(ChatModelBase):
         for key in ("order_id", "phone_tail", "sku"):
             if not ex.get(key) and history_ex.get(key):
                 ex[key] = history_ex[key]
+        if user_text.startswith("确认下单 "):
+            # 确认文本中的四位数字可能是金额或门牌号，沿用上次核对购物车的尾号。
+            previous = next((block.input for msg in reversed(messages)
+                             for block in msg.get_content_blocks("tool_call")
+                             if block.name == "place_order"), None)
+            if isinstance(previous, str):
+                try:
+                    previous = json.loads(previous)
+                except ValueError:
+                    previous = None
+            ex["phone_tail"] = previous.get("phone_tail", "") if isinstance(previous, dict) else ""
         # 特例：追问物流而订单号是继承来的、且手机位可用时，
         # 优先走"手机号定位在途订单"的语义路径，避免误选历史列表里的尾单。
         if intent == "logistics" and not current_order and ex.get("phone_tail"):
@@ -469,9 +480,12 @@ class OfflineChatModel(ChatModelBase):
                 cart = latest["view_cart"]
                 if cart.get("empty"):
                     return {"type": "answer", "text": cart.get("message", "购物车是空的哦")}
+                address = self._address(user_text)
+                if not address:
+                    return {"type": "answer", "text": "请补充完整收货地址，例如「下单，送到文三路 199 号」。"}
                 return {"type": "tool", "name": "place_order",
                         "args": {"phone_tail": phone,
-                                 "address": self._address(user_text),
+                                 "address": address,
                                  "items": None, "use_coupon": False},
                         "intent_note": "按购物车内容下单"}
             if phone:
@@ -511,8 +525,9 @@ class OfflineChatModel(ChatModelBase):
         return ""
 
     def _address(self, text: str) -> str:
-        m = re.search(r"([\u4e00-\u9fa5\d\w]{2,30}(?:路|街|道|区|号|园|镇))", text)
-        return m.group(1) if m else "浙江省杭州市西湖区文三路 199 号"
+        # 只读取明确标记的地址，保留门牌、楼栋和单元。确认文本也使用“地址”标记。
+        match = re.search(r"(?:地址\s*[用是为：:]?|送到|寄到|配送至)\s*(.*)", text)
+        return match.group(1).strip(" ，,。！!：:") if match else ""
 
     def _ticket_title(self, text: str) -> str:
         text = text.strip().replace("\n", " ")

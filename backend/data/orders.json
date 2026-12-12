@@ -143,5 +143,31 @@
     "logistics": null,
     "cancelled_at": "2026-08-20 09:40",
     "cancel_reason": "用户主动取消"
+  },
+  {
+    "order_id": "SO20260816006",
+    "user_id": "U10001",
+    "phone_tail": "3721",
+    "items": [
+      {"name": "保温焖烧杯 500ml", "qty": 1, "price": 129.0}
+    ],
+    "amount": 129.0,
+    "status": "待付款",
+    "created_at": "2026-08-16 10:00",
+    "address": "文三路 199 号",
+    "logistics": null
+  },
+  {
+    "order_id": "SO20260816007",
+    "user_id": "U10001",
+    "phone_tail": "3721",
+    "items": [
+      {"name": "云雀 Elife X3 真无线降噪耳机", "qty": 1, "price": 399.0}
+    ],
+    "amount": 399.0,
+    "status": "待付款",
+    "created_at": "2026-08-16 10:05",
+    "address": "文三路 199 号",
+    "logistics": null
   }
 ]
