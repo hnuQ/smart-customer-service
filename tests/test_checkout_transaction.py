@@ -107,6 +107,40 @@ async def test_direct_items_retry_keeps_cart_and_allows_new_purchase():
     assert await cart_store.get(USER) == original
 
 
+async def test_retry_during_commit_returns_original_order(cart, monkeypatch):
+    state = _state()
+    state.middle_context["_demo"] = True
+    state.context = [UserMsg(name="用户", content="下单")]
+    lookup = order_store.checkout_receipt
+    read = asyncio.Event()
+    resume = asyncio.Event()
+
+    async def pause_first_lookup(*args):
+        receipt = await lookup(*args)
+        if not read.is_set():
+            read.set()
+            await resume.wait()
+        return receipt
+
+    monkeypatch.setattr(order_store, "checkout_receipt", pause_first_lookup)
+    retry = asyncio.create_task(place_order("3721", ADDRESS, _agent_state=state))
+    await asyncio.wait_for(read.wait(), timeout=5)
+    try:
+        first = await place_order("3721", ADDRESS, _agent_state=state)
+        assert first["success"]
+    finally:
+        resume.set()
+    assert await retry == first
+
+
+async def test_legacy_lowercase_sku_can_check_out():
+    seed = mock_store._DATA_DIR / "cart.json"
+    seed.write_text('{"3721":[{"sku":"p1001","qty":1}]}', encoding="utf-8")
+    snapshot = await cart_store.snapshot(USER)
+    await checkout(snapshot["revision"])
+    assert await cart_store.get(USER) == []
+
+
 async def test_import_cart_once_without_ambiguous_owners():
     directory = mock_store._DATA_DIR
     rows = [{"sku": "P1002", "qty": 1}]

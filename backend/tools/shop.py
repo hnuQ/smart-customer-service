@@ -192,13 +192,15 @@ async def place_order(
     demo = state.middle_context.get("_demo") is True
     operation_id = _digest(identity.user_id, message.id if demo else text)
     request_key = _digest(address, items or [], use_coupon)
+    # 先取快照。若并发提交已清空购物车，随后必能读到同一事务的回执；
+    # 若在查回执之后才提交，create 会在写事务内再次检查操作编号。
+    cart = None if items else await cart_store.snapshot(identity.user_id)
     previous = await order_store.checkout_receipt(operation_id, identity.user_id)
     if previous:
         if previous["intent"]["request_key"] != request_key:
             return {"success": False, "message": "下单内容已变化，请重新确认"}
         return _order_result(previous["order"], previous["intent"]["coupon"])
 
-    cart = None if items else await cart_store.snapshot(identity.user_id)
     sku_rows = items or cart["items"]
     if not sku_rows:
         return {"success": False, "message": "购物车是空的，请先加入商品再下单"}

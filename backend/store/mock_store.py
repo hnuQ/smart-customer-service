@@ -260,6 +260,8 @@ class CartStore:
                     if len(owners) == 1:
                         data.setdefault(owners[0], rows)
             for owner, rows in data.items():
+                for row in rows:
+                    row["sku"] = row["sku"].strip().upper()
                 business_db.insert(db, name, owner, dict(items=rows, revision=uuid.uuid4().hex))
             db.execute("INSERT INTO imported VALUES (?)", (name,))
         cart = business_db.get(db, name, user_id)
