@@ -105,7 +105,7 @@ async def test_pending_refund_resumes_after_restart_and_returns_one_ticket(enabl
 
 
 @pytest.mark.parametrize(("action", "expected"), [
-    ("reject", "rejected"), ("expire", "expired"), ("stale", "invalidated"),
+    ("reject", "rejected"), ("expire", "expired"), ("stale", "invalidated"), ("owner_changed", "invalidated"),
 ])
 async def test_terminal_approval_without_a_refund_ticket(enable_approval, monkeypatch, action, expected):
     async with client() as api:
@@ -116,6 +116,8 @@ async def test_terminal_approval_without_a_refund_ticket(enable_approval, monkey
             monkeypatch.setattr(mock_store, "_approval_now", lambda: original() + timedelta(days=2))
         if action == "stale":
             await mock_store.order_store.update(ORDER_ID, amount=1)
+        if action == "owner_changed":
+            await mock_store.order_store.update(ORDER_ID, user_id="U10002")
         decision = "reject" if action == "reject" else "approve"
         response = await _decide(api, approval_id, decision)
         assert response.status_code == 200
@@ -140,6 +142,54 @@ async def test_terminal_approval_without_a_refund_ticket(enable_approval, monkey
             approvals = (await api.get("/api/admin/tickets", headers=ADMIN)).json()["refund_approvals"]
             assert [item["status"] for item in approvals] == ["pending", "expired"]
             assert approvals[0]["approval_id"] != approval_id
+
+
+async def test_invalid_decision_cannot_change_a_pending_approval(enable_approval):
+    async with client() as api:
+        _, approval_id = await _start_approval(api)
+        with pytest.raises(ValueError, match="无效的退款审批动作"):
+            await mock_store.ticket_store.decide_refund_approval(approval_id, "unknown", "admin")
+        listing = (await api.get("/api/admin/tickets", headers=ADMIN)).json()
+        [approval] = listing["refund_approvals"]
+        assert approval["status"] == "pending"
+        assert "decision" not in approval
+        assert not any(t.get("refund_operation_id") for t in listing["tickets"])
+
+
+async def test_concurrent_approval_and_rejection_have_one_decision(enable_approval):
+    async with client() as api:
+        _, approval_id = await _start_approval(api)
+        approved, rejected = await asyncio.gather(
+            _decide(api, approval_id, "approve"), _decide(api, approval_id, "reject"),
+        )
+        assert sorted((approved.status_code, rejected.status_code)) == [200, 409]
+        winner = approved if approved.status_code == 200 else rejected
+        receipt = winner.json()["approval"]
+        assert receipt["status"] == ("approved" if winner is approved else "rejected")
+        assert (await _decide(api, approval_id, receipt["decision"])).json()["approval"] == receipt
+
+        listing = (await api.get("/api/admin/tickets", headers=ADMIN)).json()
+        assert listing["refund_approvals"] == [receipt]
+        tickets = [t["ticket_id"] for t in listing["tickets"] if t.get("refund_operation_id")]
+        assert tickets == ([receipt["ticket_id"]] if winner is approved else [])
+
+
+async def test_two_sessions_approving_one_order_create_one_refund_ticket(enable_approval):
+    async with client() as api:
+        payload, first_id = await _start_approval(api)
+        payload["session_id"] = (await api.post("/api/sessions", headers=CUSTOMER)).json()["session_id"]
+        await api.post("/api/chat", headers=CUSTOMER, json=payload)
+        listing = (await api.get("/api/admin/tickets", headers=ADMIN)).json()
+        [second, first] = listing["refund_approvals"]
+        assert first["approval_id"] == first_id
+        responses = await asyncio.gather(_decide(api, first_id), _decide(api, second["approval_id"]))
+        assert [response.status_code for response in responses] == [200, 200]
+        approvals = {response.json()["approval"]["status"]: response.json()["approval"] for response in responses}
+        assert set(approvals) == {"approved", "invalidated"}
+        listing = (await api.get("/api/admin/tickets", headers=ADMIN)).json()
+        assert [t["ticket_id"] for t in listing["tickets"] if t.get("refund_operation_id")] == [
+            approvals["approved"]["ticket_id"],
+        ]
 
 
 async def test_failed_approval_write_keeps_pending_and_can_be_resumed(enable_approval, monkeypatch):

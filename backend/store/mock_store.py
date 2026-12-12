@@ -489,6 +489,9 @@ class TicketStore:
         return await asyncio.to_thread(read)
 
     async def decide_refund_approval(self, approval_id: str, action: str, actor_id: str) -> dict:
+        if action not in ("approve", "reject"):
+            raise ValueError("无效的退款审批动作")
+
         def decide():
             orders = order_store._filename
             with business_db.transaction(_DATA_DIR, (orders, "order_id"), (self._filename, "ticket_id")) as db:
