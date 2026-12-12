@@ -11,8 +11,10 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
 from .auth import assignable_ticket_groups, can_access_ticket, require_admin
+from .config import get_settings
 from .store import handoff
 from .store.mock_store import (
+    IdempotencyConflict,
     cart_store,
     faq_store,
     order_store,
@@ -90,7 +92,23 @@ def create_admin_router(manager, require_staff) -> APIRouter:
         result = {"tickets": items}
         if identity.role == "admin":
             result["assignable_groups"] = assignable_ticket_groups()
+            approvals = await ticket_store.list_refund_approvals()
+            if approvals or get_settings().refund_approval_enabled:
+                result["refund_approvals"] = approvals
         return result
+
+    class RefundApprovalDecision(BaseModel):
+        action: Literal["approve", "reject"]
+
+    @router.post("/refund-approvals/{approval_id}")
+    async def decide_refund(approval_id: str, body: RefundApprovalDecision, identity=Depends(require_admin)) -> dict:
+        try:
+            approval = await ticket_store.decide_refund_approval(approval_id, body.action, identity.user_id)
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except IdempotencyConflict as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return {"approval": approval}
 
     class TicketUpdate(BaseModel):
         status: str | None = Field(default=None, description="状态：待处理/处理中/已完成/已转人工")

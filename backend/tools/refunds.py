@@ -8,6 +8,7 @@ from agentscope.message import Msg
 from agentscope.state import AgentState
 
 from ..auth import confirm_write, identity_from_state
+from ..config import get_settings
 from ..store.mock_store import now_cn, order_store, ticket_store
 
 _PENDING_KEY = "pending_refund"
@@ -166,7 +167,7 @@ async def apply_refund(order_id: str, reason: str, **injected: AgentState) -> di
     refund_type = pending["refund_type"]
     operation_id = str(pending["operation_id"])
     try:
-        ticket = await ticket_store.apply_refund_atomically(
+        outcome = await ticket_store.apply_refund_atomically(
             user_id=identity.user_id,
             operation_id=operation_id,
             session_id=_agent_state.session_id,
@@ -174,11 +175,12 @@ async def apply_refund(order_id: str, reason: str, **injected: AgentState) -> di
             title=f"退款申请（{refund_type}）",
             detail=f"订单 {order['order_id']} 申请{refund_type}，原因：{reason}",
             order_id=order["order_id"],
+            approval_required=get_settings().refund_approval_enabled,
         )
     except (ValueError, LookupError) as exc:
         _agent_state.middle_context.pop(_PENDING_KEY, None)
         return {"success": False, "message": str(exc)}
-    return _record_refund_result(_agent_state, current_message, pending, ticket)
+    return _record_refund_result(_agent_state, current_message, pending, outcome)
 
 
 async def replay_refund(state: AgentState, message: Msg) -> str | None:
@@ -212,31 +214,53 @@ async def replay_refund(state: AgentState, message: Msg) -> str | None:
         return None
 
     identity = identity_from_state(state)
-    ticket = await ticket_store.refund_receipt(
+    outcome = await ticket_store.refund_outcome(
         operation_id=confirmation["operation_id"],
         session_id=state.session_id,
         user_id=identity.user_id,
         order_id=confirmation["order_id"],
     )
-    if ticket is None:
+    if outcome is None:
         return None
-    return _record_refund_result(state, message, confirmation, ticket)["message"]
+    return _record_refund_result(state, message, confirmation, outcome)["message"]
 
 
-def _record_refund_result(state, message, confirmation, ticket):
+def _record_refund_result(state, message, confirmation, outcome):
     if state.middle_context.get(_PENDING_KEY) == confirmation:
         state.middle_context.pop(_PENDING_KEY)
-    refund_type = confirmation["refund_type"]
-    result = {
-        "success": True,
-        "refund_type": refund_type,
-        "amount": ticket["amount"],
-        "ticket_id": ticket["ticket_id"],
-        "message": (
-            f"{refund_type}申请已提交（工单 {ticket['ticket_id']}），"
-            f"金额 {ticket['amount']} 元。待商家审核后 1-3 个工作日原路退回"
-        ),
-    }
+    if "approval_id" in outcome:
+        approval_id = outcome["approval_id"]
+        status = outcome["status"]
+        summary = {
+            "pending": "退款申请已提交，等待管理员审批",
+            "rejected": "退款申请未获批准",
+            "expired": "退款审批已超时",
+            "invalidated": "订单已变化，退款申请无法继续",
+            "approved": "退款申请已获批准",
+        }[status]
+        result = {
+            "success": status in {"pending", "approved"},
+            "approval_id": approval_id,
+            "approval_status": status,
+            "message": f"{summary}（审批编号 {approval_id}）。",
+        }
+        if "ticket_id" in outcome:
+            result["ticket_id"] = outcome["ticket_id"]
+            result["message"] += f"工单 {outcome['ticket_id']} 已创建。"
+        if status in {"expired", "invalidated"}:
+            result["message"] += f"如需重新申请，请先问「{outcome['order_id']} 可以退款吗？」，再回复「确认退款」。"
+    else:
+        refund_type = confirmation["refund_type"]
+        result = {
+            "success": True,
+            "refund_type": refund_type,
+            "amount": outcome["amount"],
+            "ticket_id": outcome["ticket_id"],
+            "message": (
+                f"{refund_type}申请已提交（工单 {outcome['ticket_id']}），"
+                f"金额 {outcome['amount']} 元。待商家审核后 1-3 个工作日原路退回"
+            ),
+        }
 
     state.middle_context[_LAST_KEY] = {
         "confirmation": confirmation, "message_id": message.id, "result": result,
