@@ -40,7 +40,7 @@ function deferred() {
 }
 
 function harness({ saved = null, historyStatus = 200, quickPrompts = [],
-  token = "test-customer-token", sessions = [], createGate, histories = {}, chatSessionId } = {}) {
+  token = "test-customer-token", snapshot, nextSnapshot, sessions = [], createGate, histories = {}, chatSessionId } = {}) {
   const ids = ["messages", "input", "send-btn", "new-session-btn", "quick-prompts",
     "session-list", "agent-name", "agent-avatar", "model-badge", "status-dot", "status-text"];
   const elements = Object.fromEntries(ids.map((id) => [id, new FakeElement()]));
@@ -55,7 +55,7 @@ function harness({ saved = null, historyStatus = 200, quickPrompts = [],
       getItem: (key) => storage.get(key) || null,
       setItem: (key, value) => storage.set(key, value),
     },
-    Headers: global.Headers,
+    Headers: global.Headers, AbortController, setTimeout,
     TextDecoder,
     fetch: async (url, opts) => {
       calls.push({ url, opts });
@@ -69,7 +69,13 @@ function harness({ saved = null, historyStatus = 200, quickPrompts = [],
       if (url === "/api/sessions") {
         return { ok: true, json: async () => ({ sessions }) };
       }
+      if (url.includes("/events?")) {
+        const bytes = new TextEncoder().encode("event: handoff\ndata: " + JSON.stringify(nextSnapshot) + "\n\n");
+        const chunks = [{value: bytes.subarray(0, 20)}, {value: bytes.subarray(20)}, {done: true}];
+        return {ok: true, body: {getReader: () => ({read: async () => chunks.shift()})}};
+      }
       if (url.endsWith("/history")) {
+        if (snapshot) return {ok: true, json: async () => snapshot};
         const id = url.split("/")[3];
         if (histories[id]) {
           const messages = await histories[id].promise;
@@ -216,6 +222,22 @@ async function testBrowserCredentialsAreUsedWithoutStoredToken() {
   assert.equal(sessions.opts.headers.has("Authorization"), false);
 }
 
+async function testHandoffRestoresAndReceivesFinalReply() {
+  const snapshot = {session_id: "persisted", revision: 2, handoff: "人工处理中", messages: []};
+  const nextSnapshot = {...snapshot, revision: 4, handoff: "已结束",
+    messages: [{role: "staff", text: "已为您处理"}]};
+  const h = harness({saved: "persisted", snapshot, nextSnapshot});
+  await tick();
+  await tick();
+  const watch = h.calls.find(call => call.url === "/api/sessions/persisted/events?after=2");
+  assert.equal(watch.opts.headers.Authorization, "Bearer test-customer-token");
+  assert.equal(h.elements.messages.children[0].bubble.textContent, "已为您处理");
+  assert.equal(h.elements["status-text"].textContent, "已结束");
+  assert.equal(h.elements.input.disabled, true);
+  assert.equal(h.elements["new-session-btn"].disabled, false);
+  assert.equal(watch.opts.signal.aborted, true);
+}
+
 async function testTemporaryHistoryFailureKeepsSession() {
   const h = harness({ saved: "sess_saved", historyStatus: 503 });
   h.resolveHistory();
@@ -237,7 +259,7 @@ async function testMissingHistoryCreatesReplacement() {
   const tests = [testNoSavedSessionSkipsHistory, testSavedSessionLoadsHistoryOnce, testInputDisabledUntilSessionReady,
     testQuickPromptWaitsForSessionReady, testSendUsesServerSessionId, testNewSessionBlocksSendingUntilCreated,
     testLatestHistoryWins, testEveryApiRequestCarriesBearerIdentity, testBrowserCredentialsAreUsedWithoutStoredToken,
-    testTemporaryHistoryFailureKeepsSession, testMissingHistoryCreatesReplacement];
+    testTemporaryHistoryFailureKeepsSession, testMissingHistoryCreatesReplacement, testHandoffRestoresAndReceivesFinalReply];
   let failed = 0;
   for (const test of tests) {
     try {

@@ -3,10 +3,12 @@ import json
 import sqlite3
 from contextlib import closing, contextmanager
 
+from ..telemetry import operation
+
 
 @contextmanager
 def transaction(directory, *collections):
-    with closing(sqlite3.connect(directory / "business.sqlite3", timeout=15)) as db, db:
+    with operation("sqlite.transaction", "storage"), closing(sqlite3.connect(directory / "business.sqlite3", timeout=15)) as db, db:
         db.execute("BEGIN IMMEDIATE")
         db.execute("CREATE TABLE IF NOT EXISTS records (collection TEXT, id TEXT, data TEXT NOT NULL,"
                    " PRIMARY KEY (collection, id))")

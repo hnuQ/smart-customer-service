@@ -1,7 +1,10 @@
 # -*- coding: utf-8 -*-
 """用户档案、工单与转人工工具。"""
+import asyncio
+
 from agentscope.state import AgentState
 
+from ..store import handoff
 from ..auth import identity_from_state
 from ..store.mock_store import order_store, ticket_store, user_store
 
@@ -82,22 +85,20 @@ async def transfer_to_human(reason: str, **injected: AgentState) -> dict:
     """
     state = injected["_agent_state"]
     identity = identity_from_state(state)
-    ticket = await ticket_store.create(
-        title="转人工客服请求",
-        detail=f"转人工原因：{reason}",
-        category="other",
-        priority="high",
-        user_id=identity.user_id,
-        group="after_sales_a",
-    )
+    messages = []
+    for msg in state.context:
+        if msg.role in {"user", "assistant"}:
+            text = "\n".join(b.text for b in msg.get_content_blocks("text") if b.text)
+            if text:
+                messages.append({"role": msg.role, "text": text})
+    ticket = await asyncio.to_thread(handoff.begin, state.session_id, identity.user_id, reason, messages)
     state.middle_context[HANDOFF_TICKET_KEY] = ticket["ticket_id"]
     return {
         "success": True,
         "ticket_id": ticket["ticket_id"],
-        "queue_position": 2,
         "human_service_hours": "每日 09:00-22:00",
         "message": (
-            f"已为您登记转人工服务（排队单号 {ticket['ticket_id']}，当前前方约 2 人）。"
+            f"已为您登记转人工服务（排队单号 {ticket['ticket_id']}）。"
             "人工客服服务时间为每日 09:00-22:00，接入前智能客服将停止自动回复"
         ),
     }

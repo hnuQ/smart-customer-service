@@ -97,7 +97,7 @@
     opts = opts || {};
     const wrap = document.createElement("div");
     wrap.className = `msg ${role}`;
-    const avatarTxt = role === "assistant" ? escapeHtml(el.agentAvatar.textContent || "☁") : "我";
+    const avatarTxt = role === "assistant" ? escapeHtml(el.agentAvatar.textContent || "☁") : (role === "staff" ? "客服" : "我");
     wrap.innerHTML = `
       <div class="avatar">${avatarTxt}</div>
       <div class="msg-main">
@@ -192,15 +192,77 @@
     scrollBottom();
   }
   // ---------------- SSE 解析 ----------------
+  async function readStream(res, onPart) {
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buf = "";
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buf += decoder.decode(value, { stream: true });
+      const parts = buf.split("\n\n");
+      buf = parts.pop();
+      for (const part of parts) onPart(part);
+    }
+    if (buf.trim()) onPart(buf);
+  }
+
+  let watch = null;
+  let handoff = null;
+
+  function resetHandoff() {
+    if (watch) watch.abort();
+    watch = null;
+    handoff = null;
+  }
+
+  function showHandoff(snapshot) {
+    if (snapshot.session_id !== state.sessionId || (handoff && handoff.revision > snapshot.revision)) return;
+    handoff = snapshot;
+    renderHistory(snapshot.messages);
+    setStatus(true, snapshot.handoff);
+    setSendDisabled(false);
+    if (snapshot.handoff === "已结束") {
+      if (watch) watch.abort();
+    } else if (!watch) {
+      watch = new AbortController();
+      watchHandoff(snapshot.session_id, watch);
+    }
+  }
+
+  async function watchHandoff(id, controller) {
+    while (!controller.signal.aborted) {
+      try {
+        const res = await fetch("/api/sessions/" + encodeURIComponent(id) + "/events?after=" + handoff.revision, {
+          signal: controller.signal,
+          headers: state.token ? {Authorization: "Bearer " + state.token} : {},
+        });
+        if (!res.ok) {
+          if ([401, 403, 404].includes(res.status)) {
+            setStatus(false, "人工会话不可用");
+            return;
+          }
+          throw new Error("连接失败");
+        }
+        await readStream(res, part => {
+          if (!controller.signal.aborted) handleSsePart(part, null, null);
+        });
+      } catch (_) {
+        if (!controller.signal.aborted) setStatus(false, "人工会话重连中");
+      }
+      if (!controller.signal.aborted) await new Promise(resolve => setTimeout(resolve, 1500));
+    }
+  }
+
   function send(message) {
-    if (!state.ready || state.streaming || state.switching) return;
+    if (!state.ready || state.streaming || state.switching || handoff?.handoff === "已结束") return;
     state.streaming = true;
     setSendDisabled(true);
     el.input.value = "";
     el.input.style.height = "auto";
     addBubble("user", message, { time: nowTime() });
     const slot = createAssistantSlot();
-    const statusLine = addSystemLine(`${state.config.agent_name || "小云"}正在思考…`);
+    const statusLine = addSystemLine(handoff ? "正在发送…" : `${state.config.agent_name || "小云"}正在思考…`);
 
     fetch("/api/chat", {
       method: "POST",
@@ -209,18 +271,7 @@
     })
       .then(async (res) => {
         if (!res.ok || !res.body) throw new Error("请求失败");
-        const reader = res.body.getReader();
-        const decoder = new TextDecoder();
-        let buf = "";
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          buf += decoder.decode(value, { stream: true });
-          const parts = buf.split("\n\n");
-          buf = parts.pop();
-          for (const part of parts) handleSsePart(part, slot, statusLine);
-        }
-        if (buf.trim()) handleSsePart(buf, slot, statusLine);
+        await readStream(res, part => handleSsePart(part, slot, statusLine));
       })
       .catch(() => {
         slot.text += (slot.text ? "\n\n" : "") + "（网络或服务异常，请稍后再试）";
@@ -250,6 +301,9 @@
     try { data = JSON.parse(dataLine[1]); } catch (_) { return; }
 
     switch (event) {
+      case "handoff":
+        showHandoff(data);
+        break;
       case "meta":
         if (data.session_id) {
           state.sessionId = data.session_id;
@@ -289,14 +343,15 @@
 
   function setSendDisabled(v) {
     const disabled = v || state.streaming || state.switching || !state.ready;
-    el.sendBtn.disabled = disabled;
-    el.input.disabled = disabled;
+    el.sendBtn.disabled = disabled || handoff?.handoff === "已结束";
+    el.input.disabled = el.sendBtn.disabled;
     el.newSession.disabled = disabled;
   }
 
   // ---------------- 会话 ----------------
   async function createSession() {
     const r = await api("/api/sessions", { method: "POST" });
+    resetHandoff();
     state.sessionId = r.session_id;
     localStorage.setItem(LS_KEY, r.session_id);
     el.messages.innerHTML = "";
@@ -310,10 +365,11 @@
     try {
       const r = await api(`/api/sessions/${encodeURIComponent(id)}/history`);
       if (request !== state.sessionRequest) return;
-      renderHistory(r.messages || []);
+      resetHandoff();
       state.sessionId = id;
+      if (r.handoff) showHandoff(r); else renderHistory(r.messages || []);
       localStorage.setItem(LS_KEY, id);
-      setStatus(true, "在线");
+      setStatus(true, handoff?.handoff || "在线");
       refreshSessions();
     } catch (_) {
       if (request === state.sessionRequest) setStatus(false, "会话加载失败，请重试");
@@ -339,7 +395,9 @@
     el.messages.innerHTML = "";
     if (!messages.length) return showEmptyHint();
     for (const m of messages) {
-      if (m.role === "user") {
+      if (m.role === "staff") {
+        addBubble("staff", m.text, {time: m.time});
+      } else if (m.role === "user") {
         addBubble("user", m.text);
       } else {
         const slot = createAssistantSlot();
@@ -380,7 +438,7 @@
     try {
       const r = await api(`/api/sessions/${encodeURIComponent(saved)}/history`);
       state.sessionId = saved;
-      renderHistory(r.messages || []);
+      if (r.handoff) showHandoff(r); else renderHistory(r.messages || []);
       return true;
     } catch (error) {
       if (error.status === 404) return false;
@@ -425,7 +483,7 @@
     state.ready = true;
     setSendDisabled(false);
     refreshSessions();
-    setStatus(true, "在线");
+    setStatus(true, handoff?.handoff || "在线");
 
     el.newSession.addEventListener("click", async () => {
       if (!state.ready || state.streaming || state.switching) return;
@@ -434,7 +492,7 @@
       setSendDisabled(true);
       try {
         await createSession();
-        setStatus(true, "在线");
+        setStatus(true, handoff?.handoff || "在线");
         await refreshSessions();
       } catch (_) {
         setStatus(false, "新建会话失败，请重试");

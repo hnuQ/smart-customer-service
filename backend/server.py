@@ -4,7 +4,8 @@
 toC 智能客服的 HTTP 层，基于 AgentScope 2.0 的 Agent / 事件流构建，
 前端通过 SSE 实时接收公开回复增量与脱敏后的工具调用状态。
 """
-from contextlib import asynccontextmanager
+import asyncio
+from contextlib import aclosing, asynccontextmanager
 
 from fastapi import Depends, FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
@@ -13,6 +14,8 @@ from fastapi.responses import FileResponse, Response, StreamingResponse
 from .auth import can_access_ticket, require_admin, require_customer, require_staff
 from .config import get_settings, ROOT_DIR
 from .session_manager import SessionManager
+from .store import handoff
+from .telemetry import ChatTraceMiddleware, current
 from .schemas import ChatRequest, ConfigResponse
 
 WEB_DIR = ROOT_DIR / "web"
@@ -46,6 +49,8 @@ app.add_middleware(
     allow_headers=["Authorization", "Content-Type"],
 )
 
+
+app.add_middleware(ChatTraceMiddleware)
 
 from .admin import create_admin_router
 
@@ -82,28 +87,51 @@ async def create_session(identity=Depends(require_customer)) -> dict:
 
 @app.get("/api/sessions")
 async def list_sessions(identity=Depends(require_customer)) -> dict:
-    items = []
-    for runtime in manager.list(identity):
-        items.append({
-            "session_id": runtime.session_id,
-            "created_at": runtime.created_at,
-            "last_active_at": runtime.last_active_at,
-            "message_count": len(runtime.agent.state.context),
-            "preview": runtime.preview,
-            "handed_off": runtime.handed_off,
-        })
-    items.sort(key=lambda it: it["last_active_at"], reverse=True)
-    return {"sessions": items}
+    return {"sessions": await manager.summaries(identity)}
 
 
 @app.get("/api/sessions/{session_id}/history")
 async def session_history(session_id: str, identity=Depends(require_customer)) -> dict:
+    session = await asyncio.to_thread(handoff.customer, session_id, identity.user_id)
+    if session:
+        return handoff.public(session)
     runtime = manager.get(session_id)
     if not runtime or runtime.identity != identity:
         raise HTTPException(status_code=404, detail="会话不存在")
     from .service import build_history
 
     return {"messages": build_history(runtime)}
+
+
+@app.get("/api/sessions/{session_id}/events")
+async def handoff_stream(session_id: str, after: int = 0, identity=Depends(require_customer)):
+    from .service import _sse
+
+    first = await asyncio.to_thread(handoff.customer, session_id, identity.user_id)
+    if not first:
+        raise HTTPException(status_code=404, detail="人工会话不存在")
+
+    async def events():
+        current, revision = first, after
+        idle = 0
+        while True:
+            if current["revision"] != revision:
+                yield _sse({"event": "handoff", "data": handoff.public(current)})
+                revision = current["revision"]
+            if current["handoff"] == handoff.CLOSED:
+                return
+            await asyncio.sleep(1)
+            change = await asyncio.to_thread(handoff.changed, session_id, identity.user_id, revision)
+            if change:
+                current = change
+                idle = 0
+            else:
+                idle += 1
+                if idle % 15 == 0:
+                    yield ": heartbeat\n\n"
+
+    return StreamingResponse(events(), media_type="text/event-stream",
+                             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
 
 @app.get("/api/tickets/{ticket_id}")
@@ -117,15 +145,35 @@ async def customer_ticket(ticket_id: str, identity=Depends(require_customer)) ->
     return {"ticket": {k: ticket[k] for k in fields if k in ticket}}
 
 
+class ChatResponse(StreamingResponse):
+    async def stream_response(self, send):
+        # 发送中断时在当前任务内关闭 Agent 生成器和 Span。
+        async with aclosing(self.body_iterator):
+            await super().stream_response(send)
+
+
 @app.post("/api/chat")
 async def chat(req: ChatRequest, identity=Depends(require_customer)) -> StreamingResponse:
-    from .service import stream_chat
+    from .service import handoff_events, stream_chat
+
+    if req.session_id and manager.get(req.session_id) is None:
+        session = await asyncio.to_thread(handoff.customer, req.session_id, identity.user_id, req.message)
+        if session:
+            layer = current.get()
+            if layer and layer.recorder:
+                layer.recorder.trace.session_id = session["session_id"]
+                layer.recorder.trace.message_chars = len(req.message)
+            return StreamingResponse(handoff_events(session), media_type="text/event-stream")
 
     try:
         runtime = await manager.get_or_create(req.session_id, identity)
     except LookupError:
         raise HTTPException(status_code=404, detail="会话不存在") from None
-    return StreamingResponse(
+    layer = current.get()
+    if layer and layer.recorder:
+        layer.recorder.trace.session_id = runtime.session_id
+        layer.recorder.trace.message_chars = len(req.message)
+    return ChatResponse(
         stream_chat(runtime, settings, req.message),
         media_type="text/event-stream",
         headers={

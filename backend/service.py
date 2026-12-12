@@ -4,7 +4,7 @@ import asyncio
 import json
 import logging
 from collections import defaultdict
-from contextlib import aclosing
+from contextlib import aclosing, nullcontext
 from typing import AsyncGenerator
 
 from agentscope.event import (
@@ -22,11 +22,14 @@ from agentscope.event import (
 )
 from agentscope.message import Msg, UserMsg, TextBlock
 
+from . import telemetry
 from .config import Settings
 from .session_manager import SessionRuntime
+from .store import handoff
 from .tools import TOOL_NAMES
 from .tools.refunds import is_refund_confirmation, is_refund_request, replay_refund
-from .tracing import TraceRecorder, trace_store
+from .tools.support import HANDOFF_TICKET_KEY
+from .tracing import TraceRecorder
 
 def _sse(payload: dict) -> str:
     """把事件字典编码为一条 SSE 消息。"""
@@ -63,6 +66,21 @@ class ChatStreamer:
         agent,
         message: str,
     ) -> AsyncGenerator[str, None]:
+        current = telemetry.current.get()
+        request = nullcontext(current) if current else telemetry.operation("chat", "root")
+        with request as root, telemetry.operation("agent.reply_stream", "agent") as agent_layer:
+            self._recorder = root.recorder
+            self._agent_span = agent_layer.record
+            if self._recorder:
+                rec = self._recorder.trace
+                rec.session_id = self._session_id
+                rec.model_name = self._settings.model_name
+                rec.message_chars = len(message)
+            async with aclosing(self._run(agent, message)) as chunks:
+                async for chunk in chunks:
+                    yield chunk
+
+    async def _run(self, agent, message):
         yield _sse({
             "event": "meta",
             "data": {
@@ -75,7 +93,6 @@ class ChatStreamer:
         })
 
         try:
-            self._trace(self._start_trace, message)
             user_message = UserMsg(name="用户", content=[TextBlock(text=message)])
             if is_refund_confirmation(message) or is_refund_request(message):
                 receipt = await replay_refund(agent.state, user_message)
@@ -91,13 +108,21 @@ class ChatStreamer:
                     self._trace(self._instrument, evt)
                     for chunk in self._translate(evt):
                         yield chunk
+                    if isinstance(evt, ToolResultEndEvent) and HANDOFF_TICKET_KEY in agent.state.middle_context:
+                        session = await asyncio.to_thread(
+                            handoff.customer, self._session_id, agent.state.middle_context["_identity"]["user_id"])
+                        yield _sse({"event": "handoff", "data": handoff.public(session)})
+                        yield _sse({"event": "done", "data": {"finished_reason": "handed_off"}})
+                        return
         except (asyncio.CancelledError, GeneratorExit):
-            if self._recorder is not None:
-                self._trace(self._recorder.fail, "取消")
+            layer = telemetry.current.get()
+            layer.fail()
+            layer.root.fail()
             raise
         except Exception:
-            if self._recorder is not None:
-                self._trace(self._recorder.fail, "失败")
+            layer = telemetry.current.get()
+            layer.fail()
+            layer.root.fail()
             # 原始异常可能包含路径、凭证或业务数据，只返回通用错误。
             yield _sse({"event": "error", "data": {"message": "服务暂时不可用，请稍后重试"}})
         finally:
@@ -109,45 +134,13 @@ class ChatStreamer:
         except Exception:
             logging.getLogger(__name__).warning("聊天追踪组件不可用")
 
-    def _start_trace(self, message):
-        self._recorder = trace_store.trace_begin(
-            self._session_id, message, self._settings.model_name
-        )
-        root = self._recorder.begin_span(
-            kind="root",
-            name="处理用户消息 handle_chat",
-            parent=None,
-            detail={"message_chars": len(message)},
-        )
-        self._agent_span = self._recorder.begin_span(
-            kind="agent",
-            name="客服智能体 小云 · reply_stream",
-            parent=root.id,
-            detail={"agent": "小云", "model": self._settings.model_name},
-        )
-
     def _finish_trace(self):
         rec = self._recorder
         if rec is not None:
-            if self._agent_span is not None:
-                rec.close_span(
-                    self._agent_span.id,
-                    attrs={
-                        "ttft_ms": self._ttft_ms,
-                        "tool_rounds": self._tool_rounds,
-                    },
-                )
-                self._agent_span = None
             # 落盘本轮关键信息，供调试平台列表/统计使用
             rec.trace.ttft_ms = self._ttft_ms
             rec.trace.rounds = self._tool_rounds + 1 if self._tool_rounds else 1
             rec.set_tools(self._tools_used())
-            if rec.root_id is not None:
-                rec.close_span(
-                    rec.root_id,
-                    attrs={"total_ms_all_stages": rec.now()},
-                )
-            trace_store.trace_finish(rec)
             self._recorder = None
 
     @staticmethod
@@ -227,7 +220,7 @@ class ChatStreamer:
         self._mark_ttft()
         self._close_phase_spans()
         span = rec.begin_span(
-            kind="tool",
+            kind="tool_call",
             name=f"工具调用 {self._tool_name(evt.tool_call_name)}",
             parent=self._agent_span.id if self._agent_span is not None else None,
             detail={"tool_name": self._tool_name(evt.tool_call_name)},
@@ -333,23 +326,10 @@ async def stream_chat(
 ) -> AsyncGenerator[str, None]:
     """流式处理一条用户消息，产出 SSE 文本。"""
     async with runtime.lock:
-        if runtime.handed_off:
-            yield _sse({
-                "event": "meta",
-                "data": {
-                    "session_id": runtime.session_id,
-                    "agent_name": settings.agent_name,
-                    "brand_name": settings.brand_name,
-                    "model_provider": settings.model_provider,
-                    "model_name": settings.model_name,
-                    "handed_off": True,
-                },
-            })
-            yield _sse({
-                "event": "delta",
-                "data": {"text": "当前会话已转人工客服，智能客服已停止自动回复。请等待人工接入，或点击“新的对话”开始新的咨询。"},
-            })
-            yield _sse({"event": "done", "data": {"finished_reason": "handed_off"}})
+        session = await asyncio.to_thread(handoff.customer, runtime.session_id, runtime.identity.user_id, message)
+        if session:
+            for chunk in handoff_events(session):
+                yield chunk
             return
         streamer = ChatStreamer(settings, runtime.session_id)
         try:
@@ -358,6 +338,12 @@ async def stream_chat(
                     yield chunk
         finally:
             runtime.update_preview()
+
+
+def handoff_events(session):
+    yield _sse({"event": "meta", "data": {"session_id": session["session_id"], "handed_off": True}})
+    yield _sse({"event": "handoff", "data": handoff.public(session)})
+    yield _sse({"event": "done", "data": {"finished_reason": "handed_off"}})
 
 
 def build_history(runtime) -> list[dict]:

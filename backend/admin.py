@@ -4,10 +4,14 @@
 面向运营 / 人工客服的管理端：会话监控、工单处理、FAQ 知识库管理、
 订单与用户概览。数据复用 backend/store 的 JSON 仓库。
 """
+import asyncio
+from typing import Literal
+
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
 from .auth import assignable_ticket_groups, can_access_ticket, require_admin
+from .store import handoff
 from .store.mock_store import (
     cart_store,
     faq_store,
@@ -42,9 +46,11 @@ def create_admin_router(manager, require_staff) -> APIRouter:
     async def stats(identity=Depends(require_staff)) -> dict:
         tickets = await ticket_store.all()
         visible_tickets = [t for t in tickets if can_access_ticket(identity, t)]
+        session_ids = {s.session_id for s in manager.list()} if identity.role == "admin" else set()
+        session_ids.update(t["session_id"] for t in visible_tickets if t.get("handoff"))
         return {
-            "sessions": len(manager.list()) if identity.role == "admin" else 0,
-            "handed_off": sum(1 for s in manager.list() if s.handed_off) if identity.role == "admin" else 0,
+            "sessions": len(session_ids),
+            "handed_off": sum(t.get("handoff") in (handoff.WAITING, handoff.ACTIVE) for t in visible_tickets),
             "orders": len(await order_store.all()) if identity.role == "admin" else 0,
             "users": len(await user_store.all()) if identity.role == "admin" else 0,
             "tickets": len(visible_tickets),
@@ -58,21 +64,13 @@ def create_admin_router(manager, require_staff) -> APIRouter:
     # ------------------------------------------------------------------
     @router.get("/sessions", dependencies=[Depends(require_admin)])
     async def sessions() -> dict:
-        items = []
-        for runtime in manager.list():
-            items.append({
-                "session_id": runtime.session_id,
-                "created_at": runtime.created_at,
-                "last_active_at": runtime.last_active_at,
-                "message_count": len(runtime.agent.state.context),
-                "preview": runtime.preview,
-                "handed_off": runtime.handed_off,
-            })
-        items.sort(key=lambda it: it["last_active_at"], reverse=True)
-        return {"sessions": items}
+        return {"sessions": await manager.summaries()}
 
     @router.get("/sessions/{session_id}/history", dependencies=[Depends(require_admin)])
     async def session_history(session_id: str) -> dict:
+        durable = await asyncio.to_thread(handoff.admin_history, session_id)
+        if durable:
+            return durable
         runtime = manager.get(session_id)
         if not runtime:
             raise HTTPException(status_code=404, detail="会话不存在")
@@ -108,6 +106,8 @@ def create_admin_router(manager, require_staff) -> APIRouter:
             raise HTTPException(status_code=404, detail="工单不存在")
         if not can_access_ticket(identity, existing):
             raise HTTPException(status_code=403, detail="无权处理该工单")
+        if existing.get("handoff"):
+            raise HTTPException(status_code=409, detail="请使用人工会话操作")
         updates: dict = {}
         expected: dict = {}
         if body.group is not None:
@@ -143,6 +143,22 @@ def create_admin_router(manager, require_staff) -> APIRouter:
     # ------------------------------------------------------------------
     # FAQ 知识库管理
     # ------------------------------------------------------------------
+    class HandoffAction(BaseModel):
+        action: Literal["view", "claim", "reply", "close"]
+        text: str = Field(default="", max_length=4000)
+
+    @router.post("/tickets/{ticket_id}/handoff")
+    async def handle_handoff(ticket_id: str, body: HandoffAction, identity=Depends(require_staff)):
+        try:
+            session = await asyncio.to_thread(handoff.staff, ticket_id, identity, body.action, body.text)
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except handoff.Conflict as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return session
+
     @router.get("/faq")
     async def faq() -> dict:
         return {"entries": await faq_store.all()}
