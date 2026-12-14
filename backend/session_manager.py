@@ -10,9 +10,11 @@ from datetime import datetime
 from typing import Any
 
 from agentscope.agent import Agent
+from agentscope.message import Msg, TextBlock
 
 from .auth import AuthContext
 from .config import Settings
+from .store import conversations, handoff
 from .tools.support import HANDOFF_TICKET_KEY
 
 
@@ -27,6 +29,26 @@ class SessionRuntime:
     created_at: str = field(default_factory=lambda: datetime.now().isoformat(timespec="seconds"))
     last_active_at: str = field(default_factory=lambda: datetime.now().isoformat(timespec="seconds"))
     preview: str = ""
+    revision: int = 0
+
+    def restore(self, record):
+        # 每轮从同一份可见历史开始，避免热缓存独有的工具结果改变后续意图。
+        state = self.agent.state
+        state.context = [
+            Msg(id=row["id"], role=row["role"],
+                name="用户" if row["role"] == "user" else self.agent.name,
+                metadata={"checkout_tail": self.identity.phone_tail}
+                if row["id"] == record["resume"].get("checkout_source") else {},
+                content=[TextBlock(text=row["text"])])
+            for row in record["messages"] if row["text"]
+        ]
+        # 身份、演示标记和工具权限始终来自当前请求及服务端配置。
+        for key in conversations.RESUME_KEYS:
+            state.middle_context.pop(key, None)
+            if key in record["resume"]:
+                state.middle_context[key] = record["resume"][key]
+        self.preview = record["preview"]
+        self.revision = record["revision"]
 
     @property
     def handed_off(self) -> bool:
@@ -43,7 +65,7 @@ class SessionRuntime:
 
 
 class SessionManager:
-    """会话注册表（进程内存）。"""
+    """SQLite 保存普通会话，内存仅缓存活动的 Agent。"""
 
     def __init__(self, settings: Settings, agent_factory: Any) -> None:
         self._settings = settings
@@ -62,7 +84,7 @@ class SessionManager:
             except asyncio.CancelledError:
                 pass
 
-    async def create(self, identity: AuthContext) -> SessionRuntime:
+    def _cache(self, runtime):
         # 内存上限淘汰（LRU：按 last_active_at 排序剔除最久未活动的会话）
         if len(self._sessions) >= self._settings.max_sessions:
             stale = sorted(
@@ -72,6 +94,9 @@ class SessionManager:
             for old in stale[: max(1, len(stale) - self._settings.max_sessions + 1)]:
                 self._sessions.pop(old.session_id, None)
 
+        self._sessions[runtime.session_id] = runtime
+
+    async def create(self, identity: AuthContext) -> SessionRuntime:
         import uuid
 
         session_id = "sess_" + uuid.uuid4().hex[:12]
@@ -80,16 +105,22 @@ class SessionManager:
             agent=self._agent_factory(session_id, identity=identity),
             identity=identity,
         )
-        self._sessions[session_id] = runtime
+        await asyncio.to_thread(conversations.create, session_id, identity.user_id, runtime.created_at)
+        self._cache(runtime)
         return runtime
 
     async def get_or_create(
         self, session_id: str | None, identity: AuthContext,
     ) -> SessionRuntime:
         if session_id is not None:
+            created_at = await asyncio.to_thread(conversations.created_at, session_id, identity.user_id)
+            if created_at is None:
+                raise LookupError("会话不存在")
             runtime = self.get(session_id)
             if runtime is None or runtime.identity != identity:
-                raise LookupError("会话不存在")
+                runtime = SessionRuntime(session_id, self._agent_factory(session_id, identity=identity),
+                                         identity, created_at=created_at)
+                self._cache(runtime)
             runtime.last_active_at = datetime.now().isoformat(timespec="seconds")
             return runtime
         return await self.create(identity)
@@ -104,16 +135,17 @@ class SessionManager:
         ]
 
     async def summaries(self, identity=None):
-        from .store import handoff
-
-        durable = await asyncio.to_thread(handoff.summaries, identity.user_id if identity else None)
-        items = {s["session_id"]: s for s in durable}
-        for runtime in self.list(identity):
-            if runtime.session_id not in items:
-                items[runtime.session_id] = dict(session_id=runtime.session_id, created_at=runtime.created_at,
-                    last_active_at=runtime.last_active_at, message_count=len(runtime.agent.state.context),
-                    preview=runtime.preview, handed_off=runtime.handed_off)
+        user_id = identity.user_id if identity else None
+        ordinary = await asyncio.to_thread(conversations.summaries, user_id)
+        transferred = await asyncio.to_thread(handoff.summaries, user_id)
+        items = {s["session_id"]: s for s in ordinary + transferred}
         return sorted(items.values(), key=lambda item: item["last_active_at"], reverse=True)
+
+    async def history(self, session_id, identity=None):
+        record = await asyncio.to_thread(conversations.load, session_id, identity.user_id if identity else None)
+        if record is None:
+            return None
+        return conversations.public_history(record["messages"])
 
     def remove(self, session_id: str) -> None:
         self._sessions.pop(session_id, None)

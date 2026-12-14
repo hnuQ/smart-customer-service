@@ -134,7 +134,8 @@ async def apply_refund(order_id: str, reason: str, **injected: AgentState) -> di
     pending = _agent_state.middle_context.get(_PENDING_KEY)
     if not pending:
         last = _agent_state.middle_context.get(_LAST_KEY)
-        if last and last["message_id"] == current_message.id and last["confirmation"]["order_id"] == order["order_id"]:
+        if (last and "result" in last and last["message_id"] == current_message.id
+                and last["confirmation"]["order_id"] == order["order_id"]):
             return last["result"]
         return {"success": False, "message": "请先查询退款资格并明确确认，再提交申请"}
     source_matches = not explicit_confirmation and pending.get("source_message_id") == current_message.id

@@ -25,7 +25,7 @@ from agentscope.message import Msg, UserMsg, TextBlock
 from . import telemetry
 from .config import Settings
 from .session_manager import SessionRuntime
-from .store import handoff
+from .store import conversations, handoff
 from .tools import TOOL_NAMES
 from .tools.refunds import is_refund_confirmation, is_refund_request, refund_progress, replay_refund
 from .tools.shop import replay_checkout
@@ -331,19 +331,70 @@ async def stream_chat(
     message: str,
 ) -> AsyncGenerator[str, None]:
     """流式处理一条用户消息，产出 SSE 文本。"""
-    async with runtime.lock:
+    async with runtime.lock, conversations.turn_lock(runtime.session_id):
         session = await asyncio.to_thread(handoff.customer, runtime.session_id, runtime.identity.user_id, message)
         if session:
             for chunk in handoff_events(session):
                 yield chunk
             return
+        # 等待锁期间另一个进程可能已提交回复，必须在锁内重新核对版本。
+        record = await asyncio.to_thread(conversations.load, runtime.session_id, runtime.identity.user_id)
+        if record is None:
+            yield _sse({"event": "error", "data": {"message": "会话不存在"}})
+            return
+        runtime.restore(record)
+        start = len(runtime.agent.state.context)
         streamer = ChatStreamer(settings, runtime.session_id)
+        done = None
         try:
             async with aclosing(streamer.run(runtime.agent, message)) as chunks:
                 async for chunk in chunks:
-                    yield chunk
+                    if chunk.startswith("event: done\n"):
+                        done = chunk
+                    else:
+                        yield chunk
         finally:
-            runtime.update_preview()
+            if not runtime.handed_off:
+                try:
+                    await _save_turn(runtime, start)
+                except Exception as exc:
+                    runtime.revision = -1
+                    layer = telemetry.current.get()
+                    if layer:
+                        layer.fail()
+                    trace_id = format(layer.span.get_span_context().trace_id, "032x") if layer else "-"
+                    logging.getLogger(__name__).error("普通会话保存失败 trace=%s type=%s", trace_id, type(exc).__name__)
+                    done = _sse({"event": "error", "data": {"message": "会话保存失败，请刷新核对操作结果"}})
+    if done:
+        yield done
+
+
+async def _save_turn(runtime, start):
+    state = runtime.agent.state
+    rows = _history_rows(state.context[start:])
+    if not rows:
+        return
+    runtime.update_preview()
+    resume = {key: state.middle_context[key] for key in conversations.RESUME_KEYS
+              if key in state.middle_context}
+    if "last_refund" in resume:
+        # 重试从业务库读取最新回执，无需复制工具返回值。
+        resume["last_refund"] = {k: resume["last_refund"][k] for k in ("confirmation", "message_id")}
+    write = asyncio.create_task(asyncio.to_thread(
+        conversations.save, runtime.session_id, runtime.identity.user_id, runtime.revision,
+        rows, resume, runtime.preview,
+    ))
+    # 取消 await 不会停止 SQLite 所在线程。先等提交或回滚完成，再释放会话锁。
+    cancelled = False
+    while not write.done():
+        try:
+            await asyncio.shield(write)
+        except asyncio.CancelledError:
+            cancelled = True
+    runtime.last_active_at = write.result()
+    runtime.revision += 1
+    if cancelled:
+        raise asyncio.CancelledError
 
 
 def handoff_events(session):
@@ -354,10 +405,15 @@ def handoff_events(session):
 
 def build_history(runtime) -> list[dict]:
     """从 AgentState 上下文重建历史消息（供前端回放）。"""
+    return conversations.public_history(_history_rows(runtime.agent.state.context))
+
+
+def _history_rows(context):
     messages: list[dict] = []
-    for msg in runtime.agent.state.context:
+    for msg in context:
         if msg.role == "user":
             messages.append({
+                "id": msg.id,
                 "role": "user",
                 "text": msg.get_text_content() or "",
                 "tool_calls": [],
@@ -368,6 +424,7 @@ def build_history(runtime) -> list[dict]:
                 for blk in msg.get_content_blocks("tool_call")
             ]
             messages.append({
+                "id": msg.id,
                 "role": "assistant",
                 "text": "\n".join(
                     b.text for b in msg.get_content_blocks("text") if b.text
