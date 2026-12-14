@@ -13,6 +13,7 @@ from fastapi.responses import FileResponse, Response, StreamingResponse
 
 from .auth import can_access_ticket, require_admin, require_customer, require_staff
 from .config import get_settings, ROOT_DIR
+from .operations import WriteAudit, limited_customer
 from .session_manager import SessionManager
 from .store import handoff
 from .telemetry import ChatTraceMiddleware, current
@@ -47,10 +48,12 @@ app.add_middleware(
     allow_credentials=bool(settings.allowed_origins),
     allow_methods=["GET", "POST", "PATCH", "PUT", "DELETE"],
     allow_headers=["Authorization", "Content-Type"],
+    expose_headers=["Retry-After"],
 )
 
 
 app.add_middleware(ChatTraceMiddleware)
+app.add_middleware(WriteAudit)
 
 from .admin import create_admin_router
 
@@ -80,7 +83,7 @@ async def config() -> ConfigResponse:
 
 
 @app.post("/api/sessions")
-async def create_session(identity=Depends(require_customer)) -> dict:
+async def create_session(identity=Depends(limited_customer)) -> dict:
     runtime = await manager.create(identity)
     return {"session_id": runtime.session_id}
 
@@ -176,7 +179,7 @@ class ChatResponse(StreamingResponse):
 
 
 @app.post("/api/chat")
-async def chat(req: ChatRequest, identity=Depends(require_customer)) -> StreamingResponse:
+async def chat(req: ChatRequest, identity=Depends(limited_customer)) -> StreamingResponse:
     from .service import handoff_events, stream_chat
 
     if req.session_id and manager.get(req.session_id) is None:

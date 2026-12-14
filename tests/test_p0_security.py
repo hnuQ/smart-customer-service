@@ -562,12 +562,19 @@ async def test_chat_refund_confirmation_retries_after_rolled_back_write(client, 
     assert "确认退款" in (await client.post("/api/chat", headers=customer, json=payload)).text
     payload["message"] = "确认退款"
 
-    def fail_write(*args):
-        raise RuntimeError("order write interrupted")
+    save = business_db.save
+    interrupted = []
+
+    def fail_write(db, collection, key, record):
+        if collection == "orders.json" and record["status"] == "退款中":
+            interrupted.append(key)
+            raise RuntimeError("order write interrupted")
+        return save(db, collection, key, record)
 
     with monkeypatch.context() as interruption:
         interruption.setattr(business_db, "save", fail_write)
         assert (await client.post("/api/chat", headers=customer, json=payload)).status_code == 200
+    assert interrupted == ["SO20260812003"]
     listing = await client.get("/api/admin/tickets", headers=AUTH_HEADERS["admin"])
     assert not any(ticket.get("refund_operation_id") for ticket in listing.json()["tickets"])
 

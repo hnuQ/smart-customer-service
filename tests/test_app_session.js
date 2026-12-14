@@ -39,7 +39,7 @@ function deferred() {
   return { promise, resolve };
 }
 
-function harness({ saved = null, historyStatus = 200, quickPrompts = [], approvals = () => [],
+function harness({ saved = null, historyStatus = 200, quickPrompts = [], approvals = () => [], limitedPath,
   token = "test-customer-token", snapshot, nextSnapshot, sessions = [], createGate, histories = {}, chatSessionId } = {}) {
   const ids = ["messages", "input", "send-btn", "new-session-btn", "quick-prompts",
     "session-list", "agent-name", "agent-avatar", "model-badge", "status-dot", "status-text",
@@ -65,6 +65,9 @@ function harness({ saved = null, historyStatus = 200, quickPrompts = [], approva
     TextDecoder,
     fetch: async (url, opts) => {
       calls.push({ url, opts });
+      if (url === limitedPath && opts?.method === "POST") {
+        return {ok: false, status: 429, headers: new Headers({"Retry-After": "17"})};
+      }
       if (url === "/api/refund-approvals") {
         const data = await approvals();
         if (typeof data === "number") return {ok: false, status: data};
@@ -116,6 +119,25 @@ function harness({ saved = null, historyStatus = 200, quickPrompts = [], approva
       await tick();
     },
   };
+}
+
+async function testRateLimitedChatPreservesDraftWithoutResending() {
+  const h = harness({limitedPath: "/api/chat"});
+  await tick();
+  send(h, "提交订单");
+  await tick();
+  assert.equal(h.elements.input.value, "提交订单");
+  const reply = h.elements.messages.children.find(node => node.className === "msg assistant");
+  assert.match(reply.bubble.innerHTML, /17 秒/);
+  assert.equal(h.calls.filter(c => c.url === "/api/chat").length, 1);
+  assert.equal(h.elements.input.disabled, false);
+}
+
+async function testRateLimitedSessionShowsRetryDelay() {
+  const h = harness({limitedPath: "/api/sessions"});
+  await tick();
+  assert.match(h.elements["status-text"].textContent, /17 秒/);
+  assert.equal(h.elements.input.disabled, true);
 }
 
 async function testNoSavedSessionSkipsHistory() {
@@ -391,7 +413,8 @@ async function testLateApprovalResponseDoesNotReopenPolling() {
     testTemporaryHistoryFailureKeepsSession, testMissingHistoryCreatesReplacement, testHandoffRestoresAndReceivesFinalReply,
     testApprovalRecoveredAndNotifiedOnce, testApprovalAfterChatAndTerminalStates,
     testApprovalFailureAndAuthLoss, testLateApprovalResponseDoesNotReopenPolling,
-    testImmediateDecisionAfterEmptyListNotifiesOnce, testApprovalProgressIndependentOfChatHistory];
+    testImmediateDecisionAfterEmptyListNotifiesOnce, testApprovalProgressIndependentOfChatHistory,
+    testRateLimitedChatPreservesDraftWithoutResending, testRateLimitedSessionShowsRetryDelay];
   let failed = 0;
   for (const test of tests) {
     try {

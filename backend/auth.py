@@ -77,7 +77,7 @@ def _staff_accounts():
             yield staff_id, token, valid
 
 
-async def require_identity(
+async def _authenticate(
     request: Request,
     basic: HTTPBasicCredentials | None = Depends(_basic),
     credentials: HTTPAuthorizationCredentials | None = Depends(_bearer),
@@ -112,6 +112,11 @@ async def require_identity(
         detail="缺少有效的身份凭证",
         headers={"WWW-Authenticate": 'Basic realm="Customer service"'},
     )
+
+
+async def require_identity(request: Request, identity: AuthContext = Depends(_authenticate)) -> AuthContext:
+    request.state.audit_identity = identity
+    return identity
 
 
 def confirm_write(state, description):

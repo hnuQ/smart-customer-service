@@ -10,7 +10,7 @@
 
 - **售前 / 售中 / 售后全流程客服**：浏览商品、查询详情、加购物车、查看购物车、下单、支付，以及查订单、查物流、查用户会员（积分 / 优惠券 / 会员等级）、FAQ 政策问答、申请退款退货、取消订单、创建售后工单、转人工，形成「逛 → 买 → 支付 → 售后」电商闭环。
 - **真实工具调用**：涉及订单 / 物流 / 退款 / 用户信息时，智能体强制调用查询类工具（`is_read_only=True`），不编造数据；写操作（退款 / 取消 / 建工单）需向用户说明并征得同意。
-- **数据落地**：订单、工单、退款审批与人工会话使用 SQLite，商品、用户、购物车与 FAQ 使用 JSON。
+- **数据落地**：订单、购物车、工单、退款审批、会话与审计使用 SQLite，商品、用户与 FAQ 使用 JSON。
 - **三档模型**：`dashscope`（通义千问）/ `openai`（任意 OpenAI 兼容端点）/ `mock`（内置离线规则模型）。
 - **多会话隔离**：每会话持有独立 Agent，上下文保存在 `AgentState.context`，含 LRU 淘汰与闲置回收。
 - **管理后台**：客服按组处理工单，管理员可查看全局会话、维护知识库和商品、审批退款。
@@ -182,7 +182,7 @@ C 端聊天页之外，还提供一个面向运营 / 人工客服的管理后台
 - **组权限**来自 `STAFF_ACCOUNTS` 的账号组。兼容单账号模式下，设置 `STAFF_TOKEN` 会把 `STAFF_GROUPS` 中的所有组授予该账号。只用多账号模式时请留空 `STAFF_TOKEN`。
 - **退款审批**默认关闭。设置 `REFUND_APPROVAL_ENABLED=true` 后由管理员在工单中心审批，等待期为 24 小时，访问时检查过期。通过后创建退款工单，同一操作重试返回原工单，不执行真实打款。
 
-普通会话保存在内存中。人工接管记录、工单和审批状态保存在 `backend/data/business.sqlite3`，重启后可恢复。
+普通会话和人工接管记录都保存在 `backend/data/business.sqlite3`。同机多个进程须共享该目录。内存淘汰不删除历史。客户可在聊天页查看本人的退款审批和工单编号，或发送“查询退款审批进度”。
 
 ## 调试平台（Fire Trace）
 
@@ -217,6 +217,8 @@ C 端聊天页之外，还提供一个面向运营 / 人工客服的管理后台
 | `GET` | `/api/sessions/{id}/events` | 人工会话更新流，可传 `after` 续接 |
 | `GET` | `/api/tickets/{id}` | 本人工单 |
 | `GET` | `/api/refund-approvals/{id}` | 本人退款审批进度 |
+| `GET` | `/api/refund-approvals` | 本人的退款审批列表 |
+| `GET` | `/api/admin/audit?limit=50` | 仅管理员，按写入倒序读取最近 1～200 条操作记录 |
 | `POST` | `/api/admin/refund-approvals/{id}` | 管理员审批 |
 | `POST` | `/api/admin/tickets/{id}/handoff` | 查看、认领、回复或结束人工会话 |
 | `POST` | `/api/chat` | 发送消息，返回 SSE 事件流 |
@@ -258,7 +260,7 @@ PR 自动回归在 Windows 上使用上述版本和 `requirements-test.lock` 约
 
 ## 接入真实中台
 
-订单和工单的 JSON 仅在对应集合首次初始化时导入。接入中台时需同时核对 `backend/store/mock_store.py`、`business_db.py` 和 `handoff.py`，保留归属校验、事务边界与幂等约束。
+订单、购物车和工单的 JSON 仅在对应集合首次初始化时导入。接入中台时需同时核对 `backend/store/mock_store.py`、`business_db.py` 和 `handoff.py`，保留归属校验、事务边界与幂等约束。
 
 若需线上向量检索 FAQ，可将 `backend/tools/knowledge.py` 的 `search_faq` 实现替换为 AgentScope RAG（Qdrant / Milvus + Embedding 模型）。
 
@@ -266,4 +268,11 @@ PR 自动回归在 Windows 上使用上述版本和 `requirements-test.lock` 约
 
 - 只读查询工具（查订单 / 物流 / 用户 / FAQ）与写操作工具（退款 / 取消 / 建工单 / 转人工）分离。
 - 仅 mock 演示模式使用 `PermissionMode.BYPASS`，其他模式使用 `DONT_ASK` 和明确的工具许可规则。手机号后四位不能替代认证。
-- 部署时关闭演示身份，启用 HTTPS 和限流，按需设置 `ALLOWED_ORIGINS`。请勿提交 `.env` 或运行时数据库。
+- 部署时关闭演示身份，启用 HTTPS，按需设置 `ALLOWED_ORIGINS`。请勿提交 `.env` 或运行时数据库。
+
+## 运行维护
+
+- 上线前运行 `python run.py --check`。命令只检查本地配置和数据目录，不启动服务，不验证模型连通性、反向代理或证书。失败时退出码非零，演示模式不通过部署检查。
+- 每位已登录客户的 `POST /api/chat` 和 `POST /api/sessions` 共用最近 60 秒的额度，`CHAT_REQUESTS_PER_MINUTE` 默认 30，设为 0 可关闭。超额返回 429 和 `Retry-After` 秒数。读取历史和审批列表不计入额度。
+- 审计记录已认证的写请求和 Agent 写工具调用，包含时间、角色、哈希标识、操作与结果。HTTP 成功表示请求完成，工具结果另行记录。审计不保存请求正文、令牌、工具参数或返回内容。审计写入失败会记录错误，不撤销业务操作。
+- `CHAT_HISTORY_DAYS` 默认 0，清理关闭。设置正整数后，运行 `python run.py --retention preview` 只查看预计数量。确认范围并备份数据库后，使用 `python run.py --retention apply` 显式删除超过保留天数未活动的普通会话。执行时重新检查活跃时间，跳过已转人工的会话。订单、工单、审批、幂等回执和审计记录不随普通会话删除。没有自动清理任务。
