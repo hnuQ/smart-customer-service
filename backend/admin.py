@@ -48,7 +48,7 @@ def create_admin_router(manager, require_staff) -> APIRouter:
     async def stats(identity=Depends(require_staff)) -> dict:
         tickets = await ticket_store.all()
         visible_tickets = [t for t in tickets if can_access_ticket(identity, t)]
-        session_ids = {s.session_id for s in manager.list()} if identity.role == "admin" else set()
+        session_ids = {s["session_id"] for s in await manager.summaries()} if identity.role == "admin" else set()
         session_ids.update(t["session_id"] for t in visible_tickets if t.get("handoff"))
         return {
             "sessions": len(session_ids),
@@ -62,7 +62,7 @@ def create_admin_router(manager, require_staff) -> APIRouter:
         }
 
     # ------------------------------------------------------------------
-    # 会话监控（复用 SessionManager 内存数据）
+    # 会话监控
     # ------------------------------------------------------------------
     @router.get("/sessions", dependencies=[Depends(require_admin)])
     async def sessions() -> dict:
@@ -73,12 +73,10 @@ def create_admin_router(manager, require_staff) -> APIRouter:
         durable = await asyncio.to_thread(handoff.admin_history, session_id)
         if durable:
             return durable
-        runtime = manager.get(session_id)
-        if not runtime:
+        messages = await manager.history(session_id)
+        if messages is None:
             raise HTTPException(status_code=404, detail="会话不存在")
-        from .service import build_history
-
-        return {"messages": build_history(runtime)}
+        return {"messages": messages}
 
     # ------------------------------------------------------------------
     # 工单处理

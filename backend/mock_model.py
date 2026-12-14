@@ -30,6 +30,7 @@ _PHONE_RE = re.compile(r"(?<!\d)(\d{4})(?!\d)")
 _SKU_RE = re.compile(r"P\d{3,4}", re.IGNORECASE)
 
 _BARE_PHONE_RE = re.compile(r"^\s*(\d{4})\s*$")
+_CART_ADD_PHONE = "请提供收货手机号后四位，以便将商品加入购物车。"
 
 _THINK = "思考过程："
 
@@ -60,7 +61,7 @@ def _extract(text: str) -> dict[str, str]:
     """从用户文本中提取订单号 / 手机号后四位 / 退款原因。"""
     order_match = _ORDER_RE.search(text)
     order_id = order_match.group(0).upper() if order_match else ""
-    masked = _ORDER_RE.sub("", text)
+    masked = _SKU_RE.sub(" ", _ORDER_RE.sub(" ", text))
     tail_match = _PHONE_RE.search(masked)
     phone_tail = tail_match.group(1) if tail_match else ""
     reason = "用户申请退款"
@@ -141,6 +142,8 @@ def _pending_intent(messages: list[Msg]) -> str:
             return "refund"
         if "下单" in text:
             return "checkout"
+        if text.strip() == _CART_ADD_PHONE:
+            return "cart_add"
         if "购物车" in text:
             return "cart"
         if "手机号" in text or "订单号" in text or "定位订单" in text:
@@ -272,7 +275,12 @@ class OfflineChatModel(ChatModelBase):
                     previous = json.loads(previous)
                 except ValueError:
                     previous = None
-            ex["phone_tail"] = previous.get("phone_tail", "") if isinstance(previous, dict) else ""
+            if isinstance(previous, dict):
+                ex["phone_tail"] = previous.get("phone_tail", "")
+            else:
+                # 重启后没有工具参数，使用服务端在原下单消息上重新绑定的尾号。
+                ex["phone_tail"] = next((msg.metadata["checkout_tail"] for msg in reversed(messages)
+                                         if msg.role == "user" and "checkout_tail" in msg.metadata), "")
         # 特例：追问物流而订单号是继承来的、且手机位可用时，
         # 优先走"手机号定位在途订单"的语义路径，避免误选历史列表里的尾单。
         if intent == "logistics" and not current_order and ex.get("phone_tail"):
@@ -461,10 +469,15 @@ class OfflineChatModel(ChatModelBase):
             return {"type": "tool", "name": "list_products",
                     "args": {"keyword": self._keyword(user_text)}, "intent_note": "浏览/搜索商品"}
 
-        if intent == "cart":
+        if intent in ("cart", "cart_add"):
             if latest.get("view_cart"):
                 return {"type": "answer", "text": self._compose_cart(latest["view_cart"])}
-            if sku and phone:
+            add = intent == "cart_add" or any(
+                word in user_text for word in ("加进", "加入", "加到", "加购", "放入", "添加", "放进", "放到")
+            )
+            if sku and add and not phone:
+                return {"type": "answer", "text": _CART_ADD_PHONE}
+            if sku and phone and add:
                 return {"type": "tool", "name": "add_to_cart",
                         "args": {"phone_tail": phone, "sku": sku, "qty": 1},
                         "intent_note": "把指定商品加入购物车"}

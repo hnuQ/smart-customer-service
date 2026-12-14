@@ -95,12 +95,10 @@ async def session_history(session_id: str, identity=Depends(require_customer)) -
     session = await asyncio.to_thread(handoff.customer, session_id, identity.user_id)
     if session:
         return handoff.public(session)
-    runtime = manager.get(session_id)
-    if not runtime or runtime.identity != identity:
+    messages = await manager.history(session_id, identity)
+    if messages is None:
         raise HTTPException(status_code=404, detail="会话不存在")
-    from .service import build_history
-
-    return {"messages": build_history(runtime)}
+    return {"messages": messages}
 
 
 @app.get("/api/sessions/{session_id}/events")
