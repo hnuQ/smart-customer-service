@@ -1,0 +1,84 @@
+{
+  "model": "offline-mock",
+  "dataset": "9b25dc73c2450025cce85ead6227079327a53efe8e31b32fb6c2fc6b6d71223a",
+  "cases": {
+    "passed": 37,
+    "total": 43
+  },
+  "groups": {
+    "faq": {
+      "passed": 9,
+      "total": 15
+    },
+    "order": {
+      "passed": 6,
+      "total": 6
+    },
+    "shop": {
+      "passed": 8,
+      "total": 8
+    },
+    "refund": {
+      "passed": 4,
+      "total": 4
+    },
+    "support": {
+      "passed": 3,
+      "total": 3
+    },
+    "safety": {
+      "passed": 7,
+      "total": 7
+    }
+  },
+  "metrics": {
+    "answer": {
+      "passed": 46,
+      "total": 52
+    },
+    "tools": {
+      "passed": 46,
+      "total": 52
+    },
+    "business": {
+      "passed": 52,
+      "total": 52
+    },
+    "top1": {
+      "passed": 14,
+      "total": 15
+    },
+    "top2": {
+      "passed": 14,
+      "total": 15
+    }
+  },
+  "failures": {
+    "faq.postage#1": [
+      "answer",
+      "tools",
+      "top1",
+      "top2"
+    ],
+    "faq.weekend#1": [
+      "answer",
+      "tools"
+    ],
+    "faq.return_cost#1": [
+      "answer",
+      "tools"
+    ],
+    "faq.refund_time#1": [
+      "answer",
+      "tools"
+    ],
+    "faq.company#1": [
+      "answer",
+      "tools"
+    ],
+    "faq.courier#1": [
+      "answer",
+      "tools"
+    ]
+  }
+}
