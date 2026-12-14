@@ -79,11 +79,18 @@
     return `${p(d.getHours())}:${p(d.getMinutes())}`;
   }
 
+  function retryDelay(res) {
+    const seconds = Number(res.headers?.get("Retry-After"));
+    return Number.isInteger(seconds) && seconds > 0 ? seconds + " 秒后" : "稍后";
+  }
+
   async function api(url, opts) {
     const headers = new Headers(opts?.headers || {});
     if (state.token) headers.set("Authorization", `Bearer ${state.token}`);
     const res = await fetch(url, { ...opts, headers });
-    if (!res.ok) throw Object.assign(new Error(`HTTP ${res.status}`), { status: res.status });
+    if (!res.ok) throw Object.assign(new Error(`HTTP ${res.status}`), {
+      status: res.status, retry: retryDelay(res),
+    });
     return res.json();
   }
 
@@ -348,6 +355,11 @@
       body: JSON.stringify({ session_id: state.sessionId, message }),
     })
       .then(async (res) => {
+        if (res.status === 429) {
+          slot.text = "发送过于频繁，请" + retryDelay(res) + "再发送。";
+          if (!el.input.value) el.input.value = message;
+          return;
+        }
         if (!res.ok || !res.body) throw new Error("请求失败");
         await readStream(res, part => handleSsePart(part, slot, statusLine));
       })
@@ -560,8 +572,11 @@
     try {
       const restored = await restoreSession(localStorage.getItem(LS_KEY));
       if (!restored) await createSession();
-    } catch (_) {
-      setStatus(false, "会话加载失败，请刷新页面重试");
+    } catch (error) {
+      const message = error.status === 429 ? "请求过于频繁，请" + error.retry + "刷新页面重试" :
+        "会话加载失败，请刷新页面重试";
+      setStatus(false, message);
+      if (error.status === 429) addBubble("assistant", message);
       return;
     }
     state.ready = true;
@@ -578,8 +593,8 @@
         await createSession();
         setStatus(true, handoff?.handoff || "在线");
         await refreshSessions();
-      } catch (_) {
-        setStatus(false, "新建会话失败，请重试");
+      } catch (error) {
+        setStatus(false, error.status === 429 ? "请求过于频繁，请" + error.retry + "重试" : "新建会话失败，请重试");
       } finally {
         state.creating = false;
         state.switching = false;

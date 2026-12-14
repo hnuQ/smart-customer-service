@@ -3,6 +3,7 @@
 from agentscope.tool import FunctionTool, Toolkit
 
 from ..telemetry import traced_tool
+from ..operations import audited_write
 from .knowledge import search_faq
 from .orders import list_recent_orders, query_order, track_logistics
 from .refunds import apply_refund, cancel_order, check_refund_policy
@@ -30,6 +31,6 @@ def build_toolkit() -> Toolkit:
     return Toolkit(tools=[
         *(FunctionTool(traced_tool(fn), is_read_only=True, is_state_injected=fn not in public_reads)
           for fn in READ_TOOLS),
-        *(FunctionTool(traced_tool(fn), is_read_only=False, is_state_injected=True, is_concurrency_safe=False)
+        *(FunctionTool(traced_tool(audited_write(fn)), is_read_only=False, is_state_injected=True, is_concurrency_safe=False)
           for fn in WRITE_TOOLS),
     ])

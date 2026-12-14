@@ -7,11 +7,12 @@
 import asyncio
 from typing import Literal
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import BaseModel, Field
 
 from .auth import assignable_ticket_groups, can_access_ticket, require_admin
 from .config import get_settings
+from .operations import recent_events
 from .store import handoff
 from .store.mock_store import (
     IdempotencyConflict,
@@ -44,6 +45,11 @@ def create_admin_router(manager, require_staff) -> APIRouter:
     # ------------------------------------------------------------------
     # 概览
     # ------------------------------------------------------------------
+    @router.get("/audit", dependencies=[Depends(require_admin)])
+    async def audit(response: Response, limit: int = Query(50, ge=1, le=200)) -> dict:
+        response.headers["Cache-Control"] = "no-store"
+        return {"events": await asyncio.to_thread(recent_events, limit)}
+
     @router.get("/stats")
     async def stats(identity=Depends(require_staff)) -> dict:
         tickets = await ticket_store.all()
@@ -99,7 +105,9 @@ def create_admin_router(manager, require_staff) -> APIRouter:
         action: Literal["approve", "reject"]
 
     @router.post("/refund-approvals/{approval_id}")
-    async def decide_refund(approval_id: str, body: RefundApprovalDecision, identity=Depends(require_admin)) -> dict:
+    async def decide_refund(approval_id: str, body: RefundApprovalDecision, request: Request,
+                            identity=Depends(require_admin)) -> dict:
+        request.state.audit_action = body.action
         try:
             approval = await ticket_store.decide_refund_approval(approval_id, body.action, identity.user_id)
         except LookupError as exc:
@@ -164,7 +172,8 @@ def create_admin_router(manager, require_staff) -> APIRouter:
         text: str = Field(default="", max_length=4000)
 
     @router.post("/tickets/{ticket_id}/handoff")
-    async def handle_handoff(ticket_id: str, body: HandoffAction, identity=Depends(require_staff)):
+    async def handle_handoff(ticket_id: str, body: HandoffAction, request: Request, identity=Depends(require_staff)):
+        request.state.audit_action = body.action
         try:
             session = await asyncio.to_thread(handoff.staff, ticket_id, identity, body.action, body.text)
         except LookupError as exc:

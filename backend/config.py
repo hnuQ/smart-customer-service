@@ -30,6 +30,8 @@ class Settings:
     port: int = 8000
     session_ttl_minutes: int = 120
     max_sessions: int = 200
+    chat_requests_per_minute: int = 30
+    chat_history_days: int = 0
 
     # 智能体对外展示名称
     agent_name: str = "小云"
@@ -80,6 +82,24 @@ def _resolve_model(provider: str) -> str:
     return "offline-mock"
 
 
+class ConfigError(ValueError):
+    """只含字段名和格式提示，可安全展示给命令行用户。"""
+
+
+def _parse_env(key, default, convert):
+    try:
+        return convert(os.getenv(key, str(default)))
+    except ValueError:
+        raise ConfigError(f"{key} 格式错误") from None
+
+
+def _nonnegative_int(key, default):
+    value = _parse_env(key, default, int)
+    if value < 0:
+        raise ConfigError(f"{key} 必须是非负整数")
+    return value
+
+
 @lru_cache
 def get_settings() -> Settings:
     provider = _resolve_provider()
@@ -90,15 +110,17 @@ def get_settings() -> Settings:
         openai_api_key=os.getenv("OPENAI_API_KEY") or None,
         openai_base_url=os.getenv("OPENAI_BASE_URL") or None,
         host=os.getenv("HOST", "0.0.0.0"),
-        port=int(os.getenv("PORT", "8000")),
-        session_ttl_minutes=int(os.getenv("SESSION_TTL_MINUTES", "120")),
-        max_sessions=int(os.getenv("MAX_SESSIONS", "200")),
+        port=_parse_env("PORT", 8000, int),
+        session_ttl_minutes=_parse_env("SESSION_TTL_MINUTES", 120, int),
+        max_sessions=_parse_env("MAX_SESSIONS", 200, int),
+        chat_requests_per_minute=_nonnegative_int("CHAT_REQUESTS_PER_MINUTE", 30),
+        chat_history_days=_nonnegative_int("CHAT_HISTORY_DAYS", 0),
         agent_name=os.getenv("AGENT_NAME", "小云"),
         brand_name=os.getenv("BRAND_NAME", "云雀商城"),
         demo_auth_enabled=_parse_bool(os.getenv("DEMO_AUTH_ENABLED", "false")),
-        customer_tokens=json.loads(os.getenv("CUSTOMER_TOKENS", "{}")),
+        customer_tokens=_parse_env("CUSTOMER_TOKENS", "{}", json.loads),
         admin_token=os.getenv("ADMIN_TOKEN") or None,
-        staff_accounts=json.loads(os.getenv("STAFF_ACCOUNTS", "{}")),
+        staff_accounts=_parse_env("STAFF_ACCOUNTS", "{}", json.loads),
         staff_token=os.getenv("STAFF_TOKEN") or None,
         staff_id=os.getenv("STAFF_ID", "staff_local"),
         staff_groups=tuple(
@@ -115,5 +137,5 @@ def get_settings() -> Settings:
         degradation_enabled=_parse_bool(os.getenv("DEGRADATION_ENABLED", "true")),
         fallback_provider=os.getenv("FALLBACK_PROVIDER", "mock").strip().lower(),
         fallback_model=os.getenv("FALLBACK_MODEL", "offline-mock"),
-        fallback_timeout_seconds=float(os.getenv("FALLBACK_TIMEOUT_SECONDS", "30.0")),
+        fallback_timeout_seconds=_parse_env("FALLBACK_TIMEOUT_SECONDS", 30.0, float),
     )
