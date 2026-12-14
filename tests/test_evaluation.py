@@ -118,5 +118,7 @@ def test_full_offline_baseline():
     assert report["model"] == "offline-mock"
     assert report["cases"]["total"] >= 30
     assert report["metrics"]["top1"]["total"] >= 10
+    assert report["groups"]["faq"]["passed"] == report["groups"]["faq"]["total"]
+    assert report["metrics"]["top1"]["passed"] == report["metrics"]["top1"]["total"]
     assert report["groups"]["safety"]["passed"] == report["groups"]["safety"]["total"]
     assert "demo-customer" not in result.stdout and "session_id" not in result.stdout
