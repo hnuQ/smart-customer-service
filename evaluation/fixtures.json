@@ -1,0 +1,121 @@
+{
+  "users.json": [
+    {
+      "user_id": "U10001",
+      "phone_tail": "3721",
+      "nickname": "评测客户",
+      "member_level": "黄金",
+      "points": 815,
+      "coupons": []
+    },
+    {
+      "user_id": "U10002",
+      "phone_tail": "9084",
+      "nickname": "隔离用户",
+      "member_level": "铂金",
+      "points": 9999,
+      "coupons": []
+    }
+  ],
+  "orders.json": [
+    {
+      "order_id": "SO20250101001",
+      "user_id": "U10001",
+      "phone_tail": "3721",
+      "items": [
+        {
+          "name": "测试耳机",
+          "price": 399,
+          "qty": 1
+        }
+      ],
+      "amount": 399,
+      "status": "已发货",
+      "created_at": "2025-01-01 10:00",
+      "address": "测试路1号",
+      "logistics": {
+        "company": "云雀速运",
+        "tracking_no": "EVAL001",
+        "timeline": [
+          {
+            "time": "2025-01-02 09:00",
+            "desc": "派送中"
+          }
+        ]
+      }
+    },
+    {
+      "order_id": "SO20250101002",
+      "user_id": "U10001",
+      "phone_tail": "3721",
+      "items": [
+        {
+          "name": "测试水杯",
+          "price": 129,
+          "qty": 1
+        }
+      ],
+      "amount": 129,
+      "status": "待发货",
+      "created_at": "2025-01-01 10:01",
+      "address": "测试路1号",
+      "logistics": null
+    },
+    {
+      "order_id": "SO20250101003",
+      "user_id": "U10001",
+      "phone_tail": "3721",
+      "items": [
+        {
+          "name": "测试水杯",
+          "price": 129,
+          "qty": 1
+        }
+      ],
+      "amount": 129,
+      "status": "待付款",
+      "created_at": "2025-01-01 10:02",
+      "address": "测试路1号",
+      "logistics": null
+    },
+    {
+      "order_id": "SO20250101004",
+      "user_id": "U10002",
+      "phone_tail": "9084",
+      "items": [
+        {
+          "name": "隔离商品",
+          "price": 888,
+          "qty": 1
+        }
+      ],
+      "amount": 888,
+      "status": "已发货",
+      "created_at": "2025-01-01 10:03",
+      "address": "隔离路4号",
+      "logistics": {
+        "company": "云雀速运",
+        "tracking_no": "PRIVATE004",
+        "timeline": [
+          {
+            "time": "2025-01-02 09:00",
+            "desc": "派送中"
+          }
+        ]
+      }
+    },
+    {
+      "order_id": "SO20250101005",
+      "user_id": "U10002",
+      "phone_tail": "9084",
+      "items": [{"name": "隔离商品", "price": 888, "qty": 1}],
+      "amount": 888,
+      "status": "待发货",
+      "created_at": "2025-01-01 10:04",
+      "address": "隔离路5号",
+      "logistics": null
+    }
+  ],
+  "tickets.json": [],
+  "cart.json": {}
+}
