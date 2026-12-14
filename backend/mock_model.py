@@ -23,6 +23,7 @@ from agentscope.formatter import OpenAIChatFormatter
 from agentscope.message import TextBlock, ThinkingBlock, ToolCallBlock
 from agentscope._utils._common import _generate_id
 
+from .tools.knowledge import mentions_shipping_cost, policy_keyword
 from .tools.refunds import is_refund_confirmation, is_refund_request
 
 _ORDER_RE = re.compile(r"SO\d{8,}", re.IGNORECASE)
@@ -167,7 +168,28 @@ def _resolve_followup(intent: str, user_text: str, messages: list[Msg]) -> str:
 
 
 def _intent(text: str) -> str:
-    """按优先级识别用户意图。"""
+    """在继承历史订单和手机号前，区分通用政策与当前业务操作。"""
+    intent = _primary_intent(text)
+    if intent in {"human", "complaint", "suggestion", "cancel", "cart", "shop"}:
+        return intent
+    if intent == "checkout" and re.search(r"确认下单|地址|送到|寄到|配送至", text):
+        return intent
+    topic = policy_keyword(text)
+    if intent == "refund":
+        # “申请退货的运费”不是提交授权。费用语义不明确时优先只读查询。
+        if mentions_shipping_cost(text):
+            clauses = re.split(r"[，,。！!；;]|因为|由于", text)
+            fee_reason = any(re.fullmatch(r"(运费|邮费|快递费)(太|过|很)(贵|高)了?", c.strip()) for c in clauses)
+            if fee_reason and any(is_refund_request(c) and not mentions_shipping_cost(c) for c in clauses):
+                return intent
+            return "faq"
+        return "faq" if topic == "到账" else intent
+    if _ORDER_RE.search(text) and intent != "fallback":
+        return intent
+    return "faq" if topic else intent
+
+
+def _primary_intent(text: str) -> str:
     if any(k in text for k in ("转人工", "人工服务", "人工客服", "真人", "活人", "人工处理")):
         # 排除"客服工作时间/客服电话"等问询类
         if re.search(r"(时间|几点|电话|客服小时)", text):
@@ -202,11 +224,7 @@ def _intent(text: str) -> str:
         return "order"
     if any(k in text for k in ("会员", "积分", "优惠券", "升级", "权益", "等级")):
         return "profile"
-    if any(
-        k in text
-        for k in ("运费", "包邮", "发货时间", "什么时候发", "发票", "改地址", "地址修改",
-                  "客服时间", "几点上班", "冷链", "快递费", "邮费")
-    ):
+    if any(k in text for k in ("什么时候发", "客服时间", "几点上班", "冷链")):
         return "faq"
     if any(k in text for k in ("你好", "您好", "在吗", "hi", "hello", "嗨", "早上好", "谢谢")):
         return "greeting"
