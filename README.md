@@ -124,7 +124,7 @@ python run.py --port 9000        # 自定义端口
 | `FunctionTool` / `Toolkit` | `backend/tools/` | 通过标准 docstring `Args:` 段自动解析工具 schema；`is_read_only` 标记只读查询工具 |
 | `AgentState` | `backend/session_manager.py` | 每会话独立上下文，身份由服务端注入 |
 | 事件流 | `backend/service.py` | 将允许公开的事件字段转换为 SSE |
-| RAG 知识库 | `backend/tools/knowledge.py` | 本地关键词 + 字符二元组相似度实现，签名与外部向量库兼容，可替换为 Qdrant / Milvus + Embedding |
+| RAG 知识库 | `backend/tools/knowledge.py` | 内置 FAQ 或自选本地 JSON，支持替换检索器、标注来源、低分拒答和歧义澄清 |
 
 ## 推理步骤图解
 
@@ -262,7 +262,29 @@ PR 自动回归在 Windows 上使用上述版本和 `requirements-test.lock` 约
 
 订单、购物车和工单的 JSON 仅在对应集合首次初始化时导入。接入中台时需同时核对 `backend/store/mock_store.py`、`business_db.py` 和 `handoff.py`，保留归属校验、事务边界与幂等约束。
 
-若需线上向量检索 FAQ，可将 `backend/tools/knowledge.py` 的 `search_faq` 实现替换为 AgentScope RAG（Qdrant / Milvus + Embedding 模型）。
+## 切换 RAG 知识库
+
+默认从 `backend/data/faq.json` 读取，管理员可通过后台编辑。要换库，把已审核、可向客户公开的内容保存为 UTF-8 JSON 文件。请放在 Web 静态目录之外，不要提交企业内部资料或客户数据。最小示例为
+
+```json
+[
+  {
+    "id": "pickup",
+    "title": "自提点营业时间",
+    "keywords": ["自提", "取货码"],
+    "content": "持取货码，周一到周五可自提。",
+    "source": "门店手册第 3 节"
+  }
+]
+```
+
+1. 在 `.env` 设置 `FAQ_PATH=knowledge/store.json`，路径相对项目根目录，也可用本机绝对路径。重启后，通过后台 FAQ 页核对只读条目，发送“请问自提点哪天开放？”检查回答与来源。
+2. 文件须为非空数组，每条需要唯一的字符串 `id`、非空 `title` 和 `content`。可选 `keywords` 是字符串列表，建议提供常用问法的关键词。`source` 是公开来源说明，省略时使用标题。其他字段会被拒绝。
+3. 同路径更新文件后，下次查询会重新读取。建议完整校验后原子替换。文件缺失或无效时，后台提示不可用，检索不会回退到旧库。`python run.py --check` 也会检查指定文件。清空 `FAQ_PATH` 并重启即可恢复内置库。历史回答保留当时的引用。
+
+外部库使用自身的关键词和标题，不继承内置商城的同义词映射。检索分低于 0.50 时提示无法核实，前两名分差不超过 0.03 时请客户补充。客户可回复“转人工”发起接管。离线模型在回答后显示来源，外部模型按系统提示引用。运行 `python -m pytest -q tests/test_knowledge.py` 验证切换和拒答，`python -m evaluation --check` 始终使用内置评测数据。
+
+如需替换排序算法，可在服务启动时把 `backend.tools.knowledge.retriever` 绑定到符合 `Retriever` 类型的异步函数。输入为问题和本次条目列表，返回从零开始的条目下标到 0～1 有限分数的字典，分数越大越相关。新算法需要校准分值，禁止使用其他快照的下标。服务从当前库提取答案和引用，保留 `search_faq(question)` 的调用方式。默认检索在本机完成，未接入外部向量服务。
 
 ## 隐私与安全
 
