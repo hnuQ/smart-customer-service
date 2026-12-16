@@ -32,6 +32,7 @@ class Settings:
     max_sessions: int = 200
     chat_requests_per_minute: int = 30
     chat_history_days: int = 0
+    faq_path: str = field(default="", repr=False)
 
     # 智能体对外展示名称
     agent_name: str = "小云"
@@ -115,6 +116,7 @@ def get_settings() -> Settings:
         max_sessions=_parse_env("MAX_SESSIONS", 200, int),
         chat_requests_per_minute=_nonnegative_int("CHAT_REQUESTS_PER_MINUTE", 30),
         chat_history_days=_nonnegative_int("CHAT_HISTORY_DAYS", 0),
+        faq_path=os.getenv("FAQ_PATH", "").strip(),
         agent_name=os.getenv("AGENT_NAME", "小云"),
         brand_name=os.getenv("BRAND_NAME", "云雀商城"),
         demo_auth_enabled=_parse_bool(os.getenv("DEMO_AUTH_ENABLED", "false")),

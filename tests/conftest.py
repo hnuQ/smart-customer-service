@@ -18,6 +18,7 @@ def isolated_demo(tmp_path, monkeypatch):
     monkeypatch.setenv("REFUND_APPROVAL_ENABLED", "false")
     monkeypatch.delenv("CHAT_REQUESTS_PER_MINUTE", raising=False)
     monkeypatch.delenv("CHAT_HISTORY_DAYS", raising=False)
+    monkeypatch.delenv("FAQ_PATH", raising=False)
     get_settings.cache_clear()
     yield
     get_settings.cache_clear()

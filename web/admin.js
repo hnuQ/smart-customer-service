@@ -239,17 +239,24 @@ async function saveTicket() {
 
 /* ---------------- FAQ ---------------- */
 async function refreshFaq() {
+  $("#newFaq").disabled = true;
+  $("#faqMode").textContent = "";
+  $("#faqBody").innerHTML = "";
+  window.__faqList = [];
   const data = await api("/api/admin/faq");
   const entries = data.entries || [];
+  $("#newFaq").disabled = !!data.read_only;
+  $("#faqMode").textContent = data.read_only ? "外部知识库（只读）" : "内置 FAQ";
   window.__faqList = entries;
   $("#faqBody").innerHTML = entries.map((e) =>
     "<tr>" +
-      "<td>" + esc(e.title) + "</td>" +
+      "<td>" + esc(e.title) + (e.source ? "<br><small>" + esc(e.source) + "</small>" : "") + "</td>" +
       "<td>" + esc((e.keywords || []).join("、")) + "</td>" +
       "<td>" + esc(e.content) + "</td>" +
       '<td style="white-space:nowrap">' +
-        '<button class="btn sm" data-act="edit" data-id="' + e.id + '">编辑</button> ' +
-        '<button class="btn sm danger" data-act="del" data-id="' + e.id + '">删除</button>' +
+        (data.read_only ? "只读" :
+          '<button class="btn sm" data-act="edit" data-id="' + esc(e.id) + '">编辑</button> ' +
+          '<button class="btn sm danger" data-act="del" data-id="' + esc(e.id) + '">删除</button>') +
       "</td>" +
     "</tr>"
   ).join("");

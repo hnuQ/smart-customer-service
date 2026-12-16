@@ -23,6 +23,7 @@ from agentscope.formatter import OpenAIChatFormatter
 from agentscope.message import TextBlock, ThinkingBlock, ToolCallBlock
 from agentscope._utils._common import _generate_id
 
+from .config import get_settings
 from .tools.knowledge import mentions_shipping_cost, policy_keyword
 from .tools.refunds import is_refund_confirmation, is_refund_request
 
@@ -32,6 +33,15 @@ _SKU_RE = re.compile(r"P\d{3,4}", re.IGNORECASE)
 
 _BARE_PHONE_RE = re.compile(r"^\s*(\d{4})\s*$")
 _CART_ADD_PHONE = "请提供收货手机号后四位，以便将商品加入购物车。"
+_SOURCE_MARKER = "\n\n来源「"
+_GREETINGS = ("你好", "您好", "在吗", "hi", "hello", "嗨", "早上好", "谢谢")
+_PAY_COMMAND = re.compile(
+    r"请?(?:帮我|给我|我要|我想|确认|现在|立即)?(?:完成)?(?:支付|付款|付钱)"
+    r"(?:(?:这笔|这个|该)?订单|这单)?(?:\s*SO\d{8,})?"
+    r"|(?:订单\s*)?SO\d{8,}\s*(?:支付|付款)"
+    r"|确认支付\s+SO\d{8,}\s+\d+(?:\.\d+)?元\s+模拟支付",
+    re.IGNORECASE,
+)
 
 _THINK = "思考过程："
 
@@ -99,10 +109,17 @@ def _history_entities(messages: list[Msg]) -> dict[str, str]:
             break
     parts: list[str] = []
     for m in messages[:boundary]:
-        parts.append(m.get_text_content() or "")
+        text = m.get_text_content() or ""
+        # 知识库中的示例编号、货号和数字不能成为下一轮业务操作的目标。
+        if m.role == "assistant" and _SOURCE_MARKER in text:
+            continue
+        parts.append(text)
         for block in m.get_content_blocks("tool_call"):
-            parts.append(str(getattr(block, "input", "") or ""))
+            if block.name != "search_faq":
+                parts.append(str(getattr(block, "input", "") or ""))
         for block in m.get_content_blocks("tool_result"):
+            if block.name == "search_faq":
+                continue
             output = getattr(block, "output", "")
             if isinstance(output, list):
                 output = " ".join(getattr(x, "text", "") for x in output)
@@ -139,6 +156,8 @@ def _pending_intent(messages: list[Msg]) -> str:
         text = m.get_text_content() or ""
         if not text:
             continue
+        if _SOURCE_MARKER in text:
+            return ""
         if "确认退款" in text or ("退款" in text and "确认" in text):
             return "refund"
         if "下单" in text:
@@ -170,6 +189,12 @@ def _resolve_followup(intent: str, user_text: str, messages: list[Msg]) -> str:
 def _intent(text: str) -> str:
     """在继承历史订单和手机号前，区分通用政策与当前业务操作。"""
     intent = _primary_intent(text)
+    if intent == "pay":
+        # 只有明确指令可以复用历史订单，不能从咨询、否定句中推断支付意愿。
+        command = text.strip().rstrip("。！!")
+        return "pay" if _PAY_COMMAND.fullmatch(command) else "faq"
+    if get_settings().faq_path and intent in {"fallback", "greeting"}:
+        return "greeting" if text.strip().rstrip("！!。？?") in _GREETINGS else "faq"
     if intent in {"human", "complaint", "suggestion", "cancel", "cart", "shop"}:
         return intent
     if intent == "checkout" and re.search(r"确认下单|地址|送到|寄到|配送至", text):
@@ -226,7 +251,7 @@ def _primary_intent(text: str) -> str:
         return "profile"
     if any(k in text for k in ("什么时候发", "客服时间", "几点上班", "冷链")):
         return "faq"
-    if any(k in text for k in ("你好", "您好", "在吗", "hi", "hello", "嗨", "早上好", "谢谢")):
+    if any(k in text for k in _GREETINGS):
         return "greeting"
     return "fallback"
 
@@ -730,11 +755,13 @@ class OfflineChatModel(ChatModelBase):
     def _compose_faq(self, data: dict) -> str:
         if not data.get("found"):
             return data.get("message", "知识库暂未收录这个问题，我建议您直接转人工或创建工单，专人为您解答 🙏")
-        results = data["results"]
-        text = f"关于「{results[0].get('title','')}」📚\n{results[0].get('content','')}"
-        if len(results) > 1:
-            text += f"\n\n👀 另有一条相关说明「{results[1].get('title','')}」，需要的话我再展开。"
-        return text
+        hit = data["results"][0]
+        title = hit["title"]
+        source = hit.get("source") or title
+        citation = f"{_SOURCE_MARKER}{title}」"
+        if source != title:
+            citation += f" · {source}"
+        return hit["content"] + citation
 
     def _ask_order(self) -> str:
         return "好的，请问能提供**订单号**（SO 开头的号码）吗？或者给我**收货手机号后四位**，我帮您定位订单 😊"
@@ -751,5 +778,5 @@ class OfflineChatModel(ChatModelBase):
             "· 申请退款退货 / 取消订单\n"
             "· 解答运费、发货、发票、会员积分等政策\n"
             "· 创建投诉工单 / 转人工客服\n\n"
-            "直接告诉我想做什么就好～"
+            "请补充具体需求，或回复「转人工」联系人工客服。"
         )

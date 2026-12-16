@@ -90,7 +90,8 @@
     <section class="tab-panel" id="panel-faq">
       <h2>FAQ 知识库</h2>
       <div class="toolbar">
-        <button id="newFaq" class="btn primary">＋ 新增条目</button>
+        <button id="newFaq" class="btn primary" disabled>＋ 新增条目</button>
+        <span id="faqMode" role="status"></span>
       </div>
       <table class="tbl">
         <thead><tr><th>标题</th><th>关键词</th><th>内容</th><th>操作</th></tr></thead>
@@ -183,6 +184,6 @@
   </div>
 
   <div class="toast" id="toast"></div>
-  <script src="/web/admin.js"></script>
+  <script src="/web/admin.js?v=faq-source"></script>
 </body>
 </html>

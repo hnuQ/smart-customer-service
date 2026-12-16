@@ -40,6 +40,7 @@ function ticketPage(ticketList) {
     localStorage: { getItem: () => "test-staff-token" },
     window: {}, Headers, setTimeout() {}, clearTimeout() {}, setInterval() {},
     fetch: async (url, options) => {
+      if (url === "/api/admin/faq") return { ok: true, json: async () => ticketList.faq || {} };
       if (options.method === "PATCH") requests.push(JSON.parse(options.body));
       if (url.startsWith("/api/admin/refund-approvals/")) {
         const { action } = JSON.parse(options.body);
@@ -53,8 +54,22 @@ function ticketPage(ticketList) {
     },
   };
   vm.runInNewContext(source, context);
-  return { select, button, requests, decisions, decisionButtons };
+  return { select, button, requests, decisions, decisionButtons, refreshFaq: context.refreshFaq };
 }
+
+test("custom knowledge is clearly read-only and source labels are escaped", async () => {
+  const faq = {read_only: true, entries: [{title: "提货", content: "周一", source: "<门店>", id: "pickup"}]};
+  const page = ticketPage({ tickets: [], faq });
+  await page.refreshFaq();
+  assert.equal(page.select("#newFaq").disabled, true);
+  assert.match(page.select("#faqMode").textContent, /只读/);
+  assert.match(page.select("#faqBody").innerHTML, /&lt;门店&gt;/);
+  assert.doesNotMatch(page.select("#faqBody").innerHTML, /data-act=/);
+  faq.read_only = false;
+  await page.refreshFaq();
+  assert.equal(page.select("#newFaq").disabled, false);
+  assert.match(page.select("#faqBody").innerHTML, /data-act="edit"/);
+});
 
 test("admin can submit a server-provided group for an ungrouped ticket", async () => {
   const page = ticketPage({

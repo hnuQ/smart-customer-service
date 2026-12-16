@@ -14,6 +14,7 @@ from .auth import assignable_ticket_groups, can_access_ticket, require_admin
 from .config import get_settings
 from .operations import recent_events
 from .store import handoff
+from .store.knowledge import active_entries
 from .store.mock_store import (
     IdempotencyConflict,
     cart_store,
@@ -186,19 +187,26 @@ def create_admin_router(manager, require_staff) -> APIRouter:
 
     @router.get("/faq")
     async def faq() -> dict:
-        return {"entries": await faq_store.all()}
+        try:
+            return {"entries": await active_entries(), "read_only": bool(get_settings().faq_path)}
+        except (OSError, ValueError):
+            raise HTTPException(status_code=503, detail="当前知识库不可用，请检查配置") from None
+
+    def require_editable_faq(identity=Depends(require_admin)):
+        if get_settings().faq_path:
+            raise HTTPException(status_code=403, detail="配置的外部知识库只读")
 
     class FaqCreate(BaseModel):
         title: str = Field(min_length=1)
         keywords: list[str] = Field(default_factory=list)
         content: str = Field(min_length=1)
 
-    @router.post("/faq", dependencies=[Depends(require_admin)])
+    @router.post("/faq", dependencies=[Depends(require_editable_faq)])
     async def create_faq(body: FaqCreate) -> dict:
         entry = await faq_store.create(body.title, body.keywords, body.content)
         return {"entry": entry}
 
-    @router.put("/faq/{faq_id}", dependencies=[Depends(require_admin)])
+    @router.put("/faq/{faq_id}", dependencies=[Depends(require_editable_faq)])
     async def update_faq(faq_id: str, body: FaqCreate) -> dict:
         entry = await faq_store.update(
             faq_id,
@@ -210,7 +218,7 @@ def create_admin_router(manager, require_staff) -> APIRouter:
             raise HTTPException(status_code=404, detail="FAQ 不存在")
         return {"entry": entry}
 
-    @router.delete("/faq/{faq_id}", dependencies=[Depends(require_admin)])
+    @router.delete("/faq/{faq_id}", dependencies=[Depends(require_editable_faq)])
     async def delete_faq(faq_id: str) -> dict:
         ok = await faq_store.delete(faq_id)
         if not ok:

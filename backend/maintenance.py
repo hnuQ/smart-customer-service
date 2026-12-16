@@ -7,6 +7,7 @@ from datetime import datetime, timedelta
 from urllib.parse import urlsplit
 
 from .store import business_db, conversations, handoff, mock_store
+from .store.knowledge import KnowledgeError, read_library
 
 
 def _valid_origin(origin):
@@ -27,6 +28,11 @@ def _configured(value):
 def deployment_errors(settings, *, requested_provider=""):
     """只输出字段名和整改建议，绝不打印配置对象或输入值。"""
     errors = []
+    if settings.faq_path:
+        try:
+            read_library(settings.faq_path)
+        except KnowledgeError as exc:
+            errors.append(str(exc))
     if settings.demo_auth_enabled:
         errors.append("关闭 DEMO_AUTH_ENABLED")
     keys = {"openai": settings.openai_api_key, "dashscope": settings.dashscope_api_key}
